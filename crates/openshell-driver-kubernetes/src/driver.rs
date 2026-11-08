@@ -23,8 +23,8 @@ use crate::sandbox_runtime::{
     shared_instance_secret, supervisor_bootstrap_secret, supervisor_pod, workload_fence,
 };
 use crate::shared_supervisor::{
-    ANNOTATION_SUPERVISOR_SESSION, ANNOTATION_SUPERVISOR_TOPOLOGY, GATEWAY_TOPOLOGY,
-    SharedSupervisor, SupervisorPlacement, supervisor_placement,
+    ANNOTATION_SUPERVISOR_MEMBER, ANNOTATION_SUPERVISOR_SESSION, ANNOTATION_SUPERVISOR_TOPOLOGY,
+    GATEWAY_TOPOLOGY, SharedSupervisor, SupervisorPlacement, supervisor_placement,
 };
 use futures::{Stream, StreamExt, TryStreamExt};
 use k8s_openapi::api::authentication::v1::{
@@ -3861,6 +3861,25 @@ impl KubernetesComputeDriver {
         let workload_pod_name = workload_pod.metadata.name.clone().ok_or_else(|| {
             KubernetesDriverError::Message("workload Pod has no name".to_string())
         })?;
+        // A node supervisor serves only its own node, so the scheduler picks
+        // the node first. The missing bootstrap Secret keeps the ungated Pod
+        // from running until the launch is placed.
+        let node_member = if matches!(target, GenerationLaunchTarget::Shared { .. })
+            && self.config.supervisor_topology == Some(SupervisorTopology::Node)
+        {
+            remove_scheduling_gates(&pods, &workload_pod_name).await?;
+            Some(
+                wait_for_workload_node(
+                    &pods,
+                    &workload_pod_name,
+                    &workload_pod_uid,
+                    NODE_SCHEDULING_TIMEOUT,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let mut annotations = serde_json::json!({
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: workload_pod_uid.clone(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: fence_uid.clone(),
@@ -3868,6 +3887,9 @@ impl KubernetesComputeDriver {
         });
         if let GenerationLaunchTarget::Dedicated { pod_uid, .. } = &target {
             annotations[ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID] = pod_uid.clone().into();
+        }
+        if let Some(member) = &node_member {
+            annotations[ANNOTATION_SUPERVISOR_MEMBER] = member.clone().into();
         }
         if let Some(policy) = target.control_policy() {
             annotations[ANNOTATION_SANDBOX_RUNTIME_CONTROL_POLICY_UID] = policy.uid.clone().into();
@@ -3974,10 +3996,12 @@ impl KubernetesComputeDriver {
             workload_owner.clone(),
         );
         let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
-        secrets
-            .create(&PostParams::default(), &sandbox_secret)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?;
+        if node_member.is_none() {
+            secrets
+                .create(&PostParams::default(), &sandbox_secret)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?;
+        }
         match &target {
             GenerationLaunchTarget::Dedicated { pod_uid, .. } => {
                 let descriptor = provisioned
@@ -4027,11 +4051,6 @@ impl KubernetesComputeDriver {
                 .map_err(KubernetesDriverError::from_kube)?;
             }
             GenerationLaunchTarget::Shared { shared, route, .. } => {
-                if self.config.supervisor_topology == Some(SupervisorTopology::Node) {
-                    return Err(KubernetesDriverError::Precondition(
-                        "supervisor_topology=node cannot launch sandboxes yet: placement on the workload node's supervisor is not implemented".to_string(),
-                    ));
-                }
                 self.create_generation_image_pull_secrets(
                     namespace,
                     names,
@@ -4054,22 +4073,26 @@ impl KubernetesComputeDriver {
                 // the host without waiting for the runtime.
                 shared
                     .supervision()
-                    .launch(&registration, |launch_material| async {
-                        secrets
-                            .create(
-                                &PostParams::default(),
-                                &shared_instance_secret(
-                                    namespace,
-                                    names,
-                                    sandbox_id,
-                                    launch_material,
-                                    instance_owner,
-                                ),
-                            )
-                            .await
-                            .map(|_| ())
-                            .map_err(KubernetesDriverError::from_kube)
-                    })
+                    .launch(
+                        &registration,
+                        node_member.as_deref(),
+                        |launch_material| async {
+                            secrets
+                                .create(
+                                    &PostParams::default(),
+                                    &shared_instance_secret(
+                                        namespace,
+                                        names,
+                                        sandbox_id,
+                                        launch_material,
+                                        instance_owner,
+                                    ),
+                                )
+                                .await
+                                .map(|_| ())
+                                .map_err(KubernetesDriverError::from_kube)
+                        },
+                    )
                     .await
                     .map_err(|error| match error {
                         LaunchError::Persist(error) => error,
@@ -4088,13 +4111,14 @@ impl KubernetesComputeDriver {
                     })?;
             }
         }
-        pods.patch(
-            &workload_pod_name,
-            &PatchParams::default(),
-            &Patch::Merge(&serde_json::json!({"spec": {"schedulingGates": []}})),
-        )
-        .await
-        .map_err(KubernetesDriverError::from_kube)?;
+        if node_member.is_some() {
+            secrets
+                .create(&PostParams::default(), &sandbox_secret)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?;
+        } else {
+            remove_scheduling_gates(&pods, &workload_pod_name).await?;
+        }
         patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
             sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
         })
@@ -4550,6 +4574,8 @@ impl KubernetesComputeDriver {
                         ANNOTATION_SANDBOX_RUNTIME_CONTROL_GENERATION: generation.as_str(),
                         ANNOTATION_SUPERVISOR_TOPOLOGY: topology,
                         ANNOTATION_SUPERVISOR_SESSION: instance_route,
+                        // The new generation records its own node once scheduled.
+                        ANNOTATION_SUPERVISOR_MEMBER: serde_json::Value::Null,
                     });
                     running_patch["spec"]["podTemplate"]["spec"] = restart_pod_template_spec(
                         &volumes,
@@ -5296,9 +5322,17 @@ impl KubernetesComputeDriver {
                     .namespace
                     .clone()
                     .unwrap_or_else(|| self.config.namespace.clone());
+                let member = object
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.get(ANNOTATION_SUPERVISOR_MEMBER))
+                    .filter(|member| !member.is_empty())
+                    .cloned();
                 Some(RecoverableInstance {
                     route,
                     sandbox_id: sandbox_id.clone(),
+                    member,
                     record: SharedInstanceSecretRecord {
                         namespace,
                         sandbox_id,
@@ -7406,6 +7440,61 @@ const SANDBOX_POD_UID_PATH: &str = "/.openshell/pod-identity/uid";
 const SANDBOX_PROXY_CA_VOLUME_NAME: &str = "openshell-run";
 const SANDBOX_PROXY_CA_MOUNT_PATH: &str = "/run";
 const SANDBOX_BOOTSTRAP_SCHEDULING_GATE: &str = "openshell.ai/bootstrap";
+/// Longest wait for the scheduler to bind a node-topology workload Pod.
+const NODE_SCHEDULING_TIMEOUT: Duration = Duration::from_mins(1);
+const NODE_SCHEDULING_POLL: Duration = Duration::from_millis(500);
+
+async fn remove_scheduling_gates(pods: &Api<Pod>, name: &str) -> Result<(), KubernetesDriverError> {
+    pods.patch(
+        name,
+        &PatchParams::default(),
+        &Patch::Merge(&serde_json::json!({"spec": {"schedulingGates": []}})),
+    )
+    .await
+    .map(drop)
+    .map_err(KubernetesDriverError::from_kube)
+}
+
+/// The node the scheduler bound workload Pod `name` (UID `uid`) to. Fails
+/// when it isn't bound within `timeout` or the Pod is gone or replaced.
+async fn wait_for_workload_node(
+    pods: &Api<Pod>,
+    name: &str,
+    uid: &str,
+    timeout: Duration,
+) -> Result<String, KubernetesDriverError> {
+    let wait = async {
+        loop {
+            let pod = tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(name))
+                .await
+                .map_err(|_| {
+                    KubernetesDriverError::Message("timed out reading the workload Pod".to_string())
+                })?
+                .map_err(KubernetesDriverError::from_kube)?
+                .filter(|pod| pod.metadata.uid.as_deref() == Some(uid))
+                .ok_or_else(|| {
+                    KubernetesDriverError::Precondition(
+                        "the workload Pod was deleted or replaced before it was scheduled"
+                            .to_string(),
+                    )
+                })?;
+            if let Some(node) = pod
+                .spec
+                .and_then(|spec| spec.node_name)
+                .filter(|node| !node.is_empty())
+            {
+                return Ok(node);
+            }
+            tokio::time::sleep(NODE_SCHEDULING_POLL).await;
+        }
+    };
+    tokio::time::timeout(timeout, wait).await.map_err(|_| {
+        KubernetesDriverError::Precondition(format!(
+            "the workload Pod was not scheduled within {} s; no node may have room for it",
+            timeout.as_secs()
+        ))
+    })?
+}
 
 fn sandbox_bootstrap_secret_name(spec: &serde_json::Value) -> Option<&str> {
     spec["volumes"]
@@ -8873,6 +8962,7 @@ fn sandbox_runtime_suspension_completion_patch(resource_version: &str) -> serde_
                 ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_TOPOLOGY: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_SESSION: serde_json::Value::Null,
+                ANNOTATION_SUPERVISOR_MEMBER: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_READINESS: "unavailable",
@@ -9616,6 +9706,73 @@ mod tests {
         )
     }
 
+    type QueuedResponses = Arc<std::sync::Mutex<VecDeque<http::Response<kube::client::Body>>>>;
+
+    fn pod_api_answering(
+        responses: Vec<http::Response<kube::client::Body>>,
+    ) -> (Api<Pod>, QueuedResponses) {
+        let responses = Arc::new(std::sync::Mutex::new(VecDeque::from(responses)));
+        let remaining = responses.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let responses = remaining.clone();
+            async move {
+                assert_eq!(request.method(), http::Method::GET);
+                assert_eq!(
+                    request.uri().path(),
+                    "/api/v1/namespaces/openshell/pods/workload"
+                );
+                let response = responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected Kubernetes API request");
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let client = Client::new(service, "openshell");
+        (Api::namespaced(client, "openshell"), responses)
+    }
+
+    fn workload_pod_json(uid: &str, node: Option<&str>) -> http::Response<kube::client::Body> {
+        kube_test_response(
+            http::StatusCode::OK,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "workload", "namespace": "openshell", "uid": uid},
+                "spec": {"containers": [], "nodeName": node},
+            }),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn node_topology_waits_for_the_scheduler_to_bind_the_workload() {
+        let (pods, remaining) = pod_api_answering(vec![
+            workload_pod_json("uid-1", None),
+            workload_pod_json("uid-1", Some("node-a")),
+        ]);
+        let node = wait_for_workload_node(&pods, "workload", "uid-1", NODE_SCHEDULING_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(node, "node-a");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        // A replaced Pod is not the one this launch validated.
+        let (pods, _) = pod_api_answering(vec![workload_pod_json("uid-2", Some("node-a"))]);
+        let error = wait_for_workload_node(&pods, "workload", "uid-1", NODE_SCHEDULING_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("replaced"), "{error}");
+
+        // An unschedulable Pod fails the launch once the wait runs out.
+        let (pods, _) =
+            pod_api_answering((0..8).map(|_| workload_pod_json("uid-1", None)).collect());
+        let error = wait_for_workload_node(&pods, "workload", "uid-1", Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not scheduled"), "{error}");
+    }
+
     fn network_trust_bundle(gateway_id: &str, digest: &str) -> NetworkSupervisorTrustBundle {
         NetworkSupervisorTrustBundle::new(
             b"-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n".to_vec(),
@@ -10287,12 +10444,9 @@ mod tests {
         let annotations = &patch["metadata"]["annotations"];
         assert!(annotations[ANNOTATION_SUPERVISOR_TOPOLOGY].is_null());
         assert!(annotations[ANNOTATION_SUPERVISOR_SESSION].is_null());
-        assert!(
-            annotations
-                .as_object()
-                .unwrap()
-                .contains_key(ANNOTATION_SUPERVISOR_SESSION)
-        );
+        for key in [ANNOTATION_SUPERVISOR_SESSION, ANNOTATION_SUPERVISOR_MEMBER] {
+            assert!(annotations.as_object().unwrap().contains_key(key), "{key}");
+        }
     }
 
     #[test]

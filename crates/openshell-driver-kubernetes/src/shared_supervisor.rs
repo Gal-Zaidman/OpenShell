@@ -35,6 +35,10 @@ pub const ANNOTATION_SUPERVISOR_TOPOLOGY: &str = "openshell.ai/sandbox-runtime-s
 /// annotation key keeps its established `-session` name.
 pub const ANNOTATION_SUPERVISOR_SESSION: &str = "openshell.ai/sandbox-runtime-supervisor-session";
 pub const GATEWAY_TOPOLOGY: &str = "gateway";
+/// Pool member, the node name, that alone may supervise a node-topology
+/// generation. Recovery reads it from the Sandbox resource, since the
+/// workload Pod may be gone.
+pub const ANNOTATION_SUPERVISOR_MEMBER: &str = "openshell.ai/sandbox-runtime-supervisor-member";
 /// Key of the supervisor token in `shared_supervisor.token_secret_name`.
 pub const TOKEN_SECRET_KEY: &str = "token";
 /// Annotation recording the token's expiry (Unix seconds) for operators.
