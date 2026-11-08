@@ -476,6 +476,29 @@ When the setting is removed, reconciliation suspends shared generations, and a
 restart creates the dedicated generation's boundary Service the shared one never
 had.
 
+#### Node topology
+
+`supervisor_topology = "node"` runs the same shared pool with one supervisor
+per node, and pins each generation to the supervisor on its workload's node.
+The driver binds pool members to nodes (`bind_members_to_nodes`): the gateway
+accepts a supervisor only when the Pod its identity token resolves to is
+scheduled on the node it claims as its pool member ID.
+
+- **Placement.** The driver removes the scheduling gate before it assigns the
+  instance and waits up to 60 seconds for the scheduler to bind the workload
+  Pod to a node. A Pod that is deleted or replaced while it waits fails the
+  launch. The node name is the pinned member: it travels in the placement
+  request, the gateway's assignment record, and the
+  `openshell.ai/sandbox-runtime-supervisor-member` annotation on the Sandbox
+  resource. The workload cannot start before its bootstrap Secret exists, so
+  the driver creates the Secret last, and the kubelet reports a `FailedMount`
+  Warning for it until then.
+- **Recovery and takeover.** Recovery reads the member annotation and skips a
+  node-topology generation that lacks one. Placement, takeover, and recovery
+  of a pinned instance only consider its own member, so a lost node
+  supervisor's instances wait for it to return. A restart clears the
+  annotation, and the new generation records its own node.
+
 ## Sandbox Resource
 
 The driver works with the `agents.x-k8s.io` `Sandbox` custom resource. It

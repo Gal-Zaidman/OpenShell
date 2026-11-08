@@ -198,9 +198,14 @@ control listener: it dials the gateway and receives its assignments from it.
   `ServiceAccount` token (audience `openshell-supervisor`) from
   `--identity-token-file` (`OPENSHELL_SUPERVISOR_IDENTITY_TOKEN_FILE`) in the
   `x-openshell-host-identity-token` header, re-read on every connection
-  attempt; the gateway refuses the supervisor token without it. The stream starts with a hello carrying a per-process
-  instance id and a connection epoch; the gateway supersedes an older stream
-  of the same process and refuses a delayed older connection.
+  attempt. The gateway verifies it, and refuses the supervisor token without
+  it under `require_identity_token` or the node topology. With
+  `--node-supervisor` (`OPENSHELL_SUPERVISOR_NODE`), the host serves only its
+  node's sandboxes, and the gateway requires its member ID to be the node its
+  identity token proves. The stream starts
+  with a hello carrying a per-process instance id and a connection epoch; the
+  gateway supersedes an older stream of the same process and refuses a delayed
+  older connection.
 - **Assignments.** The gateway owns the desired set and sends it as complete
   `AssignmentSnapshot`s with session-scoped revisions. `shared_host::SharedHost::reconcile`
   validates the snapshot as a whole (at most 256 instances, no route twice),

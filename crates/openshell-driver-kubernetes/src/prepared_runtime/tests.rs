@@ -156,7 +156,7 @@ impl InstancePlacement for Placement {
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
         panic!("recovery")
     }
-    fn record_recovered(&self, _: SandboxInstanceAssignment) -> PlacementFuture {
+    fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {
         panic!("recovery")
     }
 }

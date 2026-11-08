@@ -139,6 +139,7 @@ async fn preparation_inventory_is_scoped_durable_and_excludes_unadmitted_and_cla
     pool.record_assignment_scoped(
         &pending.registration.to_assignment().unwrap(),
         RecordPhase::Admitting,
+        None,
         Some(("default", 1, "test-pool")),
     )
     .await
@@ -1025,6 +1026,7 @@ async fn retirement_covers_admitting_records_but_never_a_claim_or_other_identity
     pool.record_assignment_scoped(
         &pending.registration.to_assignment().unwrap(),
         RecordPhase::Admitting,
+        None,
         Some(("default", 1, "test-pool")),
     )
     .await
