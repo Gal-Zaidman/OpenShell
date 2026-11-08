@@ -27,9 +27,9 @@
 //! request still carries the bearer token.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tracing::instrument::WithSubscriber as _;
 
@@ -59,8 +59,10 @@ const ROUTE_REPLY_REDIRECT: u8 = 0x02;
 const ROUTE_REPLY_UNKNOWN: u8 = 0x03;
 
 /// Unauthenticated sockets the listener handshakes at once, across sandbox
-/// instances.
+/// instances, beyond each source's free slot.
 const MAX_PENDING_HANDSHAKES: usize = 64;
+/// Bounds the memory of tracking free-slot sources; see `admit`.
+const MAX_FREE_SLOTS: usize = 1024;
 /// Unauthenticated sockets naming one handle; one handle cannot exhaust the
 /// listener for every other sandbox instance.
 const MAX_PENDING_HANDSHAKES_PER_ROUTE: usize = 4;
@@ -538,10 +540,63 @@ impl Drop for RouteRegistration {
     }
 }
 
-fn lock(routes: &Mutex<Routes>) -> std::sync::MutexGuard<'_, Routes> {
-    routes
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Sources holding their one handshake outside the shared bound.
+#[derive(Default)]
+struct FreeSlots {
+    taken: Mutex<HashSet<IpAddr>>,
+    exhausted_warned: AtomicBool,
+}
+
+struct FreeSlot {
+    slots: Arc<FreeSlots>,
+    source: IpAddr,
+}
+
+impl FreeSlots {
+    fn try_take(self: &Arc<Self>, source: IpAddr) -> Option<FreeSlot> {
+        let mut taken = lock(&self.taken);
+        if taken.len() >= MAX_FREE_SLOTS {
+            if !self.exhausted_warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!("routed runtime free handshake slots exhausted");
+            }
+            return None;
+        }
+        taken.insert(source).then(|| FreeSlot {
+            slots: self.clone(),
+            source,
+        })
+    }
+}
+
+impl Drop for FreeSlot {
+    fn drop(&mut self) {
+        lock(&self.slots.taken).remove(&self.source);
+    }
+}
+
+enum HandshakePermit {
+    Free { _slot: FreeSlot },
+    Shared { _permit: OwnedSemaphorePermit },
+}
+
+/// The first pending handshake of each of up to `MAX_FREE_SLOTS` sources is
+/// admitted outside the shared bound; any other needs a shared permit.
+fn admit(
+    free: &Arc<FreeSlots>,
+    shared: &Arc<Semaphore>,
+    source: IpAddr,
+) -> Option<HandshakePermit> {
+    if let Some(slot) = free.try_take(source.to_canonical()) {
+        return Some(HandshakePermit::Free { _slot: slot });
+    }
+    let permit = shared.clone().try_acquire_owned().ok()?;
+    Some(HandshakePermit::Shared { _permit: permit })
 }
 
 fn bind_tcp(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
@@ -557,16 +612,18 @@ fn bind_tcp(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::from_std(socket.into())
 }
 
-/// Route each accepted socket within global and per-handle handshake bounds.
+/// Route each accepted socket within the bounds `admit` and
+/// `route_connection` enforce.
 async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes>>) {
+    let free = Arc::new(FreeSlots::default());
     let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
     // Owned here so aborting the listener also cancels pending handshakes.
     let mut handshakes = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let stream = match accepted {
-                    Ok((stream, _)) => stream,
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
                     Err(error) => {
                         // Descriptor exhaustion and similar errors are transient.
                         tracing::warn!(%error, "routed runtime accept failed");
@@ -574,8 +631,12 @@ async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes
                         continue;
                     }
                 };
-                let Ok(permit) = pending.clone().try_acquire_owned() else {
-                    tracing::debug!("routed runtime handshake limit reached; closing connection");
+                let source = peer.ip();
+                let Some(permit) = admit(&free, &pending, source) else {
+                    // The supervisor's log layer prints only the message.
+                    tracing::debug!(
+                        "routed runtime handshake limit reached for {source}; closing connection"
+                    );
                     continue;
                 };
                 openshell_core::net::set_tcp_nodelay_best_effort(&stream);
@@ -595,7 +656,7 @@ async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes
 async fn route_connection(
     mut stream: tokio::net::TcpStream,
     routes: &Mutex<Routes>,
-    _listener_permit: OwnedSemaphorePermit,
+    _permit: HandshakePermit,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let (version, handle) = tokio::time::timeout_at(deadline, read_route_preface(&mut stream))
@@ -1325,5 +1386,58 @@ mod tests {
         ] {
             assert!(negotiate_scripted(malformed).await.0.is_err());
         }
+    }
+
+    fn source(index: u32) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + index))
+    }
+
+    #[test]
+    fn each_source_keeps_one_handshake_outside_the_shared_bound() {
+        let free = Arc::new(FreeSlots::default());
+        let shared = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
+        let first = admit(&free, &shared, source(0)).unwrap();
+        assert!(matches!(first, HandshakePermit::Free { .. }));
+        let mut flood = Vec::new();
+        while let Some(permit) = admit(&free, &shared, source(0)) {
+            assert!(matches!(permit, HandshakePermit::Shared { .. }));
+            flood.push(permit);
+        }
+        assert_eq!(flood.len(), MAX_PENDING_HANDSHAKES);
+        let others = (1..=u32::try_from(MAX_PENDING_HANDSHAKES).unwrap() + 1)
+            .map(|index| admit(&free, &shared, source(index)).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            others
+                .iter()
+                .all(|permit| matches!(permit, HandshakePermit::Free { .. }))
+        );
+        // An IPv4-mapped peer is its IPv4 source.
+        let mapped = match source(1) {
+            IpAddr::V4(address) => IpAddr::V6(address.to_ipv6_mapped()),
+            IpAddr::V6(_) => unreachable!(),
+        };
+        assert!(admit(&free, &shared, mapped).is_none());
+
+        drop((first, flood, others));
+        assert!(lock(&free.taken).is_empty());
+        assert_eq!(shared.available_permits(), MAX_PENDING_HANDSHAKES);
+    }
+
+    #[test]
+    fn sources_past_the_free_slot_bound_share_the_global_bound() {
+        let free = Arc::new(FreeSlots::default());
+        let shared = Arc::new(Semaphore::new(1));
+        let bound = u32::try_from(MAX_FREE_SLOTS).unwrap();
+        let held = (0..bound)
+            .map(|index| admit(&free, &shared, source(index)).unwrap())
+            .collect::<Vec<_>>();
+        assert!(!free.exhausted_warned.load(Ordering::Relaxed));
+        let fallback = admit(&free, &shared, source(bound)).unwrap();
+        assert!(matches!(fallback, HandshakePermit::Shared { .. }));
+        assert!(free.exhausted_warned.load(Ordering::Relaxed));
+        assert!(admit(&free, &shared, source(bound + 1)).is_none());
+        drop((held, fallback));
+        assert!(lock(&free.taken).is_empty());
     }
 }
