@@ -29,6 +29,25 @@ tests:
             csi:
               driver: csi.spiffe.io
               readOnly: true
+  - it: accepts the Broker with node-topology supervisors
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+        openshell.gateway.spiffe_broker:
+          spiffe_id_prefix: spiffe://example.org/openshell
+          endpoint: https://spire-broker.spire.svc:8443
+          server_spiffe_id_prefix: spiffe://example.org/spire/agent/k8s_psat/cluster
+          workload_api_socket_path: /spiffe-workload-api/spire-agent.sock
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: spiffe-workload-api
+            csi:
+              driver: csi.spiffe.io
+              readOnly: true
   - it: refuses ambiguous Broker peer policies
     template: templates/statefulset.yaml
     set:

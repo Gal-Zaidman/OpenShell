@@ -1577,7 +1577,7 @@ async fn run_stream(
     let mut inbound = match opened {
         Ok(inbound) => inbound,
         Err(error) => {
-            tracing::warn!(%error, "could not open the supervisor host stream");
+            tracing::warn!("could not open the supervisor host stream: {error}");
             return lost(false);
         }
     };
@@ -1606,7 +1606,7 @@ async fn run_stream(
                 let payload = match message {
                     Some(Ok(message)) => message.payload,
                     Some(Err(status)) => {
-                        tracing::warn!(%status, "gateway assignment stream failed");
+                        tracing::warn!("gateway assignment stream failed: {status}");
                         break lost(accepted);
                     }
                     None => break lost(accepted),

@@ -20,6 +20,7 @@ pub const TEST_HOST: &str = "host.openshell.internal";
 pub const SUPERVISOR_COMPONENT: &str = "app.kubernetes.io/component=supervisor";
 const INSTANCE_ROUTE_ANNOTATION: &str = "openshell.ai/sandbox-runtime-supervisor-session";
 const GENERATION_ANNOTATION: &str = "openshell.ai/sandbox-runtime-generation";
+const MEMBER_ANNOTATION: &str = "openshell.ai/sandbox-runtime-supervisor-member";
 /// The workload's main process: it records its PID once and a counter that
 /// lives only in its memory every second. A restarted process would start
 /// counting from one again.
@@ -350,6 +351,10 @@ pub struct Generation {
     pub route: String,
     pub runtime: String,
     pub workload_pod_uid: String,
+    /// Node the workload Pod is scheduled to.
+    pub workload_node: Option<String>,
+    /// Pool member the generation is pinned to (node topology only).
+    pub member: Option<String>,
 }
 
 pub async fn generation(name: &str) -> Generation {
@@ -397,6 +402,8 @@ pub async fn generation(name: &str) -> Generation {
             .as_str()
             .expect("workload Pod UID")
             .to_string(),
+        workload_node: workload["spec"]["nodeName"].as_str().map(str::to_string),
+        member: annotations[MEMBER_ANNOTATION].as_str().map(str::to_string),
     }
 }
 

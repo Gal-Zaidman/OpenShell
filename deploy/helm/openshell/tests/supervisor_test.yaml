@@ -806,6 +806,26 @@ tests:
           value: 512Mi
         template: templates/supervisor.yaml
         documentIndex: 0
+  - it: gives node supervisors the largest per-member cap
+    set:
+      supervisor:
+        pool:
+          maxInstancesPerMember: 16
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.supervisor_pool\]\nmax_instances_per_member = 1024\n'
+        template: templates/gateway-config.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
+            value: "1024"
+        template: templates/supervisor.yaml
+        documentIndex: 0
   - it: accepts a per-member cap of one sandbox
     template: templates/supervisor.yaml
     set:
@@ -886,6 +906,20 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor.replicas (3) exceeds replicaCount (1) * supervisor.pool.maxMembersPerGateway (2) = 2; add gateway replicas or raise maxMembersPerGateway
+  - it: ignores supervisor.replicas when counting node-topology members
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        replicas: 3
+        pool:
+          maxMembersPerGateway: 2
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - isKind:
+          of: DaemonSet
+        documentIndex: 0
   - it: rejects a supervisor HPA maximum above what the gateways serve
     template: templates/supervisor.yaml
     set:
@@ -1029,7 +1063,7 @@ tests:
           supervisor_topology: invalid
     asserts:
       - failedTemplate:
-          errorMessage: supervisor_topology must be gateway or workspace; omit it to disable the shared supervisor
+          errorMessage: supervisor_topology must be gateway, node, or workspace; omit it to disable the shared supervisor
   - it: rejects enabled topology for another compute driver
     template: templates/supervisor.yaml
     set:
@@ -1041,3 +1075,146 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor_topology requires the kubernetes compute driver
+  - it: runs one supervisor per node bound to its node in the node topology
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        replicas: 3
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: kind
+          value: DaemonSet
+      - notExists:
+          path: spec.replicas
+      - notExists:
+          path: spec.strategy
+      - equal:
+          path: spec.updateStrategy
+          value:
+            type: RollingUpdate
+            rollingUpdate:
+              maxSurge: 0
+              maxUnavailable: 1
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: openshell-supervisor
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - notExists:
+          path: spec.template.spec.nodeSelector
+      - notExists:
+          path: spec.template.spec.tolerations
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_MEMBER_ID
+            valueFrom:
+              fieldRef:
+                fieldPath: spec.nodeName
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-supervisor
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: /var/run/secrets/openshell-supervisor/token
+  - it: places node supervisors on tainted and selected nodes
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        nodeSelector:
+          openshell.ai/sandbox-pool: gpu
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: kind
+          value: DaemonSet
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            openshell.ai/sandbox-pool: gpu
+      - equal:
+          path: spec.template.spec.tolerations
+          value:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+  - it: keeps node-topology runtimes on their node and renders no disruption budget
+    template: templates/supervisor-service.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.internalTrafficPolicy
+          value: Local
+        template: templates/supervisor-service.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/supervisor-pdb.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/supervisor-serviceaccount.yaml
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+        template: templates/supervisor-serviceaccount.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'shared_supervisor = \{ require_identity_token = false, runtime_port = 5500, service_account_name = "openshell-supervisor", service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
+        template: templates/gateway-config.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'supervisor_topology = "node"'
+        template: templates/gateway-config.yaml
+  - it: keeps the gateway topology a Deployment unbound to nodes
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - equal:
+          path: kind
+          value: Deployment
+        template: templates/supervisor.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --node-supervisor
+        template: templates/supervisor.yaml
+      - notExists:
+          path: spec.internalTrafficPolicy
+        template: templates/supervisor-service.yaml
+  - it: rejects autoscaling in the node topology
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        autoscaling:
+          enabled: true
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.autoscaling.enabled requires supervisor_topology = gateway
+  - it: names the node topology in its refusals
+    template: templates/supervisor.yaml
+    set:
+      upstreamProxy:
+        url: http://proxy.example:3128
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor_topology=node does not support upstream proxy settings
