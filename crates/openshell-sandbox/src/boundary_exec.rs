@@ -190,8 +190,8 @@ impl LocalBoundaryExec {
                 command.env(key, value);
             }
         }
-        if let Some((ca_cert_path, combined_bundle_path)) = self.ca_file_paths.as_deref() {
-            for (key, value) in crate::child_env::tls_env_vars(ca_cert_path, combined_bundle_path) {
+        if let Some((_, combined_bundle_path)) = self.ca_file_paths.as_deref() {
+            for (key, value) in crate::child_env::tls_env_vars(combined_bundle_path) {
                 command.env(key, value);
             }
         }

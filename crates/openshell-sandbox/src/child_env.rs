@@ -33,12 +33,11 @@ pub fn is_tls_environment_variable(key: &str) -> bool {
 }
 
 pub fn tls_env_vars_for_mode<S: BuildHasher>(
-    ca_cert_path: &Path,
     combined_bundle_path: &Path,
     mode: TlsEnvironmentMode,
     user_environment: &HashMap<String, String, S>,
 ) -> Vec<(&'static str, String)> {
-    tls_env_vars(ca_cert_path, combined_bundle_path)
+    tls_env_vars(combined_bundle_path)
         .into_iter()
         .filter(|(key, _)| {
             matches!(mode, TlsEnvironmentMode::Override) || !user_environment.contains_key(*key)
@@ -164,15 +163,13 @@ impl EnvTarget for tokio::process::Command {
     }
 }
 
-pub fn tls_env_vars(
-    ca_cert_path: &Path,
-    combined_bundle_path: &Path,
-) -> [(&'static str, String); 6] {
-    let ca_cert_path = ca_cert_path.display().to_string();
+/// Every variable names the combined bundle: an external enforcer re-signs
+/// with the operator's additional CA, which the bundle alone carries.
+pub fn tls_env_vars(combined_bundle_path: &Path) -> [(&'static str, String); 6] {
     let combined_bundle_path = combined_bundle_path.display().to_string();
     [
-        ("NODE_EXTRA_CA_CERTS", ca_cert_path.clone()),
-        ("DENO_CERT", ca_cert_path),
+        ("NODE_EXTRA_CA_CERTS", combined_bundle_path.clone()),
+        ("DENO_CERT", combined_bundle_path.clone()),
         ("SSL_CERT_FILE", combined_bundle_path.clone()),
         ("REQUESTS_CA_BUNDLE", combined_bundle_path.clone()),
         ("CURL_CA_BUNDLE", combined_bundle_path.clone()),
@@ -195,29 +192,28 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        let ca_cert_path = Path::new("/etc/openshell-tls/openshell-ca.pem");
         let combined_bundle_path = Path::new("/etc/openshell-tls/ca-bundle.pem");
-        for (key, value) in tls_env_vars(ca_cert_path, combined_bundle_path) {
+        for (key, value) in tls_env_vars(combined_bundle_path) {
             cmd.env(key, value);
         }
 
         let output = cmd.output().expect("spawn env");
         let stdout = String::from_utf8(output.stdout).expect("utf8");
 
-        assert!(stdout.contains("NODE_EXTRA_CA_CERTS=/etc/openshell-tls/openshell-ca.pem"));
-        assert!(stdout.contains("DENO_CERT=/etc/openshell-tls/openshell-ca.pem"));
+        assert!(stdout.contains("NODE_EXTRA_CA_CERTS=/etc/openshell-tls/ca-bundle.pem"));
+        assert!(stdout.contains("DENO_CERT=/etc/openshell-tls/ca-bundle.pem"));
         assert!(stdout.contains("SSL_CERT_FILE=/etc/openshell-tls/ca-bundle.pem"));
         assert!(stdout.contains("REQUESTS_CA_BUNDLE=/etc/openshell-tls/ca-bundle.pem"));
         assert!(stdout.contains("CURL_CA_BUNDLE=/etc/openshell-tls/ca-bundle.pem"));
         assert!(stdout.contains("GIT_SSL_CAINFO=/etc/openshell-tls/ca-bundle.pem"));
 
-        let keys = tls_env_vars(ca_cert_path, combined_bundle_path).map(|(key, _)| key);
+        let keys = tls_env_vars(combined_bundle_path).map(|(key, _)| key);
         assert!(
             !keys.contains(&openshell_core::sandbox_env::TLS_CA),
             "destination/child trust must not overwrite gateway mTLS trust"
         );
         assert_ne!(
-            ca_cert_path,
+            combined_bundle_path,
             Path::new(openshell_core::container_paths::TLS_CA_MOUNT_PATH)
         );
     }

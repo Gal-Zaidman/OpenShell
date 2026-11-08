@@ -3811,6 +3811,55 @@ mod tests {
     }
 
     #[test]
+    fn native_network_filter_leaves_inet_sockets_to_the_kernel() {
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let control_address = control.local_addr().unwrap();
+        let (launcher, listener) =
+            crate::linux::workload_launcher::start_with(true).expect("start workload launcher");
+        let broker = NetworkBroker::start_with_dns_address(
+            listener,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(control_address.port()),
+        )
+        .expect("start network broker");
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let receiver_address = receiver.local_addr().unwrap();
+        let (service, client, unconnected, connected) = launcher
+            .execute(move || -> io::Result<_> {
+                let service = TcpListener::bind("127.0.0.1:0")?;
+                let client = TcpStream::connect(service.local_addr()?)?;
+                // No broker refuses the protected port in this mode.
+                drop(TcpStream::connect(control_address)?);
+                let unconnected = UdpSocket::bind("127.0.0.1:0")?;
+                unconnected.send_to(b"a", receiver_address)?;
+                let connected = UdpSocket::bind("127.0.0.1:0")?;
+                connected.connect(receiver_address)?;
+                connected.send(b"b")?;
+                Ok((service, client, unconnected, connected))
+            })
+            .expect("launcher result")
+            .expect("kernel-created sockets");
+        let registry = lock(&broker.registry);
+        for socket in [
+            service.as_raw_fd(),
+            client.as_raw_fd(),
+            unconnected.as_raw_fd(),
+            connected.as_raw_fd(),
+        ] {
+            assert!(registry.resolve(std::process::id(), socket).is_err());
+        }
+        drop(registry);
+        assert!(control.accept().is_ok());
+        let mut datagram = [0_u8; 1];
+        for _ in 0..2 {
+            assert_eq!(receiver.recv(&mut datagram).unwrap(), 1);
+        }
+    }
+
+    #[test]
     fn dns_tcp_accept_errors_map_to_keep_serving_actions() {
         for error in [
             io::Error::from_raw_os_error(libc::EMFILE),
@@ -4114,8 +4163,16 @@ mod tests {
     /// The launcher thread inherits the workload listener, so every mediated
     /// syscall inside `operation` blocks until the broker answers it.
     fn mediated<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> T {
-        let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+        mediated_with(false, operation)
+    }
+
+    /// [`mediated`] under the listener filter for `native_network`.
+    fn mediated_with<T: Send + 'static>(
+        native_network: bool,
+        operation: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (launcher, listener) = crate::linux::workload_launcher::start_with(native_network)
+            .expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         launcher.execute(operation).expect("launcher result")
     }
@@ -4398,27 +4455,34 @@ mod tests {
             .spawn()
             .expect("spawn target");
         let target_tgid = libc::pid_t::try_from(target.id()).expect("target PID fits pid_t");
-        let (affinity, limits) = mediated(move || {
-            // SAFETY: the target is this test's live disposable child, the
-            // affinity mask is the caller's own, and both limit pointers are
-            // null, so the continued call would only validate the target.
-            unsafe {
-                (
-                    affinity_errno(target_tgid),
-                    errno(libc::syscall(
-                        libc::SYS_prlimit64,
-                        target_tgid,
-                        libc::c_long::from(libc::RLIMIT_CORE),
-                        std::ptr::null::<Rlimit64>(),
-                        std::ptr::null::<Rlimit64>(),
-                    )),
-                )
-            }
-        });
+        for native_network in [false, true] {
+            let (affinity, limits) = mediated_with(native_network, move || {
+                // SAFETY: the target is this test's live disposable child, the
+                // affinity mask is the caller's own, and both limit pointers
+                // are null, so the continued call would only validate the
+                // target.
+                unsafe {
+                    (
+                        affinity_errno(target_tgid),
+                        errno(libc::syscall(
+                            libc::SYS_prlimit64,
+                            target_tgid,
+                            libc::c_long::from(libc::RLIMIT_CORE),
+                            std::ptr::null::<Rlimit64>(),
+                            std::ptr::null::<Rlimit64>(),
+                        )),
+                    )
+                }
+            });
+            assert_eq!(
+                affinity,
+                Some(libc::EPERM),
+                "native_network={native_network}"
+            );
+            assert_eq!(limits, Some(libc::EPERM), "native_network={native_network}");
+        }
         let _ = target.kill();
         let _ = target.wait();
-        assert_eq!(affinity, Some(libc::EPERM));
-        assert_eq!(limits, Some(libc::EPERM));
     }
 
     /// The broker resolves every `sched_set*` target against the caller's

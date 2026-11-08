@@ -354,17 +354,26 @@ pub fn install_listener(syscalls: &[i64]) -> io::Result<NotificationListener> {
 /// `sendto()` retains the audited cBPF fast path. `accept`/`accept4` run
 /// natively: the broker binds every INET socket to loopback before injecting
 /// it, and accepted sockets inherit their listener's binding.
-pub fn install_workload_listener() -> io::Result<NotificationListener> {
-    #[allow(unused_mut)] // SYS_open is unavailable on some architectures.
-    let mut syscalls = vec![
-        libc::SYS_socket,
-        libc::SYS_connect,
-        libc::SYS_bind,
-        libc::SYS_listen,
-        libc::SYS_sendto,
-        libc::SYS_sendmsg,
-        libc::SYS_sendmmsg,
-        libc::SYS_setsockopt,
+///
+/// With `native_network`, an external enforcer filters the workload's
+/// connections, so only signals, opens, and the scheduling, priority, and
+/// resource-limit calls notify, and the kernel creates the workload's sockets.
+pub fn install_workload_listener(native_network: bool) -> io::Result<NotificationListener> {
+    let mut syscalls = if native_network {
+        Vec::new()
+    } else {
+        vec![
+            libc::SYS_socket,
+            libc::SYS_connect,
+            libc::SYS_bind,
+            libc::SYS_listen,
+            libc::SYS_sendto,
+            libc::SYS_sendmsg,
+            libc::SYS_sendmmsg,
+            libc::SYS_setsockopt,
+        ]
+    };
+    syscalls.extend([
         libc::SYS_kill,
         libc::SYS_tkill,
         libc::SYS_tgkill,
@@ -372,7 +381,7 @@ pub fn install_workload_listener() -> io::Result<NotificationListener> {
         libc::SYS_rt_sigqueueinfo,
         libc::SYS_openat,
         libc::SYS_openat2,
-    ];
+    ]);
     syscalls.extend(
         crate::linux::process_sched::MEDIATED_PROCESS_SCHED_SYSCALLS
             .iter()

@@ -69,6 +69,22 @@ endpoint in the image `ENV` does the same for the main process; exec children
 start from a cleared environment (`ChildEnvironment::Cleared`), never see the
 image's endpoint, and still get the relay default.
 
+## Native-network mode
+
+The `openshell.native_network = "true"` resource claim
+(`openshell_sandbox_backend::native_network_claimed`) selects
+native-network mode for the sandbox's life. An external enforcer filters the
+workload's connections, so `install_workload_listener(true)` notifies only
+signals, opens, and the scheduling, priority, and resource-limit calls, the kernel creates the workload's sockets with no broker
+registration or loopback pinning, and the workload resolves through the
+provider's advertised nameservers. The DNS relay on `127.0.0.53` serves only
+registered sockets, so it serves nothing in this mode. The broker
+doesn't refuse connections to the protected control port; the routed runtime
+listener's per-source admission bounds that exposure. The socket domain
+allowlist, the ptrace, BPF, `io_uring`, and mount blocks, Landlock, child
+self-protection, close-on-exec, and the runtime control connection are
+unchanged.
+
 ## Supervisor takeover
 
 The boundary advertises `openshell.sandbox.supervisor-takeover`. A replacement
