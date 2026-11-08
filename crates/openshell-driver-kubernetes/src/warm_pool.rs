@@ -639,6 +639,7 @@ impl KubernetesComputeDriver {
             pod_uid: pod_uid.into(),
             secret_name: names.sandbox_secret.clone(),
             session_id: record.session_id,
+            member: None,
         };
         let verification_keys = gateway_verification_keys(&record.trust.verification_keys)?;
         let workload_identity = ResolvedWorkloadIdentity::new(

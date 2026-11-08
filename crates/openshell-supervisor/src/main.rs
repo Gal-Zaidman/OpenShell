@@ -127,6 +127,12 @@ struct Args {
     )]
     identity_token_file: Option<PathBuf>,
 
+    /// Serve only this node's sandboxes, as one supervisor per node: the
+    /// pool member ID must be the node name, and the supervisor doesn't leave
+    /// the pool on shutdown, since no other member may take its instances.
+    #[arg(long, env = "OPENSHELL_SUPERVISOR_NODE")]
+    node_supervisor: bool,
+
     /// Listener for routed runtime-initiated Sandbox Protocol connections.
     #[arg(long, required_if_eq("mode", "shared"))]
     runtime_listen: Option<std::net::SocketAddr>,
@@ -633,6 +639,7 @@ fn main() -> Result<()> {
         || args.address.is_some()
         || args.token_file.is_some()
         || args.identity_token_file.is_some()
+        || args.node_supervisor
         || (args.runtime_listen.is_some() && args.warm_prepared_file.is_none())
         || args.session_root.is_some()
     {
