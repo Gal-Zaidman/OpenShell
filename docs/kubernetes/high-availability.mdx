@@ -568,7 +568,7 @@ replicas so sandboxes can fail over:
 gatewayConfig:
   openshell.drivers.kubernetes:
     # Creates a supervisor Deployment alongside the gateway.
-    # Per-workspace and per-node supervisor options are planned.
+    # Use supervisor_topology: node for one supervisor per node.
     supervisor_topology: gateway
 
 supervisor:
@@ -720,6 +720,60 @@ helm pull oci://quay.io/ai-openshell/charts/openshell --version <version> --unta
 helm install openshell ./openshell -n openshell \
   -f openshell/values-scale-10k.yaml --set server.externalDbSecret=<secret>
 ```
+
+### Run one supervisor per node
+
+With `supervisor_topology: node`, the chart runs the shared supervisor as a
+DaemonSet, and each sandbox is served by the supervisor on its workload's node.
+The scheduler picks the node. A sandbox never moves to another node's
+supervisor.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: node
+```
+
+Each supervisor's Pod-bound token also proves its node: the gateway accepts a
+supervisor only for the node that the token's Pod runs on. Your cluster must
+meet these conditions:
+
+- The ServiceAccount restriction above holds. Anyone who can create its Pods
+  or tokens can claim any node.
+- Only principals that can already create Pods in the sandbox namespace can
+  create Secrets there. A node-topology workload Pod is scheduled before its
+  bootstrap Secret exists, so a Secret created first under that name is
+  mounted until the gateway's own create fails and rolls back the sandbox.
+
+We recommend running the API server with the `Node` authorizer and the
+`NodeRestriction` admission plugin, so a compromised node's kubelet cannot
+obtain tokens for another node's supervisor.
+
+Sandbox creation waits up to 60 seconds for the scheduler to place the
+workload, and fails if that node has no attached supervisor. If sandbox
+templates tolerate node taints, set the same tolerations in
+`supervisor.tolerations`; if they select a node pool, cover it with
+`supervisor.nodeSelector`. GPU nodes usually need:
+
+```yaml
+supervisor:
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+```
+
+The chart renders no PodDisruptionBudget or HPA for the DaemonSet and ignores
+`supervisor.replicas`. It also ignores `supervisor.pool.maxInstancesPerMember`
+and sets each supervisor's cap to 1024, so a supervisor accepts every sandbox
+the kubelet admits on its node. Size `supervisor.resources` for the kubelet's
+`maxPods` on your sandbox nodes. When a node's supervisor restarts, its sandboxes pause
+until the replacement attaches within `supervisor.recoveryTimeoutSeconds`.
+A lost node takes its sandboxes with it.
+
+Switching `supervisor_topology` between `gateway` and `node` terminates
+running shared sandboxes at the recovery timeout. Restart them to run under
+the new topology.
 
 ## Next Steps
 

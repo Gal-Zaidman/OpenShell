@@ -91,14 +91,15 @@ supervisor:
   # workloads. 1 has no failover; use 2 or more to survive losing a member.
   # Only the supervisor Deployment's replica count depends on this value, so
   # changing it neither restarts the gateway nor replaces running members.
-  # Ignored when supervisor.autoscaling.enabled is true. Must not exceed
-  # replicaCount * supervisor.pool.maxMembersPerGateway.
+  # Ignored when supervisor.autoscaling.enabled is true or supervisor_topology
+  # = "node". Must not exceed replicaCount * supervisor.pool.maxMembersPerGateway.
   replicas: 1
   pool:
     # -- Most sandboxes one supervisor runs, rendered as
     # [openshell.gateway.supervisor_pool] max_instances_per_member and passed
     # to each supervisor. Must be an integer from 1 to 1024. The gateway
-    # refuses a sandbox when every supervisor is full.
+    # refuses a sandbox when every supervisor is full. Ignored with
+    # supervisor_topology = "node", which uses 1024.
     maxInstancesPerMember: 128
     # -- Most supervisors one gateway replica serves, rendered as
     # [openshell.gateway.supervisor_pool] max_members_per_gateway. Must be a
@@ -148,10 +149,11 @@ supervisor:
   # integer from 30 to 300. Null leaves the gateway's pool default of 60
   # seconds.
   recoveryTimeoutSeconds: 60
-  # Pod security context for the shared supervisor Deployment, rendered only
-  # when gatewayConfig selects supervisor_topology = "gateway". On OpenShift,
-  # set the user and group IDs to null so the restricted-v2 SCC can assign the
-  # namespace range; ci/values-openshift-scc.yaml does this.
+  # Pod security context for the shared supervisor Deployment or DaemonSet,
+  # rendered only when gatewayConfig selects supervisor_topology = "gateway" or
+  # "node". On OpenShift, set the user and group IDs to null so the
+  # restricted-v2 SCC can assign the namespace range;
+  # ci/values-openshift-scc.yaml does this.
   podSecurityContext:
     # -- Require the shared supervisor to run as a non-root user.
     runAsNonRoot: true
@@ -165,9 +167,17 @@ supervisor:
       # -- Seccomp profile applied to the shared supervisor pod.
       type: RuntimeDefault
   # -- Affinity rules for the shared supervisor pod, rendered only when
-  # gatewayConfig selects supervisor_topology = "gateway". Top-level affinity
-  # applies only to the gateway pod.
+  # gatewayConfig selects supervisor_topology = "gateway" or "node". Top-level
+  # affinity applies only to the gateway pod.
   affinity: {}
+  # -- Node selector for the shared supervisor pod. With
+  # supervisor_topology = "node", it must cover every node that can host
+  # sandboxes.
+  nodeSelector: {}
+  # -- Tolerations for the shared supervisor pod. With
+  # supervisor_topology = "node", tolerate every taint a sandbox template
+  # tolerates, such as `nvidia.com/gpu` on GPU nodes.
+  tolerations: []
   network:
     # -- Name of an operator-owned ConfigMap with a `ca.crt` key containing additional destination CA certificates for sandbox supervisors. Empty disables additional destination trust.
     additionalCaConfigMapName: ""

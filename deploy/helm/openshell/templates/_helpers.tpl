@@ -359,12 +359,21 @@ flag — so the default value works for any release name or namespace without
 override.
 */}}
 {{/*
-Whether the gateway supervisor topology is enabled. Read from the
-raw gateway configuration so openshell.effectiveKubernetesConfig can use it.
+Whether a shared supervisor topology (gateway or node) is enabled. Read from
+the raw gateway configuration so openshell.effectiveKubernetesConfig can use it.
 */}}
 {{- define "openshell.supervisorEnabled" -}}
 {{- $kubernetes := get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict -}}
-{{- if eq (get $kubernetes "supervisor_topology" | default "") "gateway" -}}true{{- end -}}
+{{- if has (get $kubernetes "supervisor_topology" | default "") (list "gateway" "node") -}}true{{- end -}}
+{{- end }}
+
+{{/*
+Whether the shared supervisor runs one Pod per node (a DaemonSet) instead of a
+replicated Deployment.
+*/}}
+{{- define "openshell.supervisorNodeTopology" -}}
+{{- $kubernetes := get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict -}}
+{{- if eq (get $kubernetes "supervisor_topology" | default "") "node" -}}true{{- end -}}
 {{- end }}
 
 {{/*
@@ -514,9 +523,17 @@ key, default, and optionally max.
 {{- end -}}
 {{- end }}
 
-{{/* Most sandboxes one supervisor runs (supervisor.pool.maxInstancesPerMember). */}}
+{{/*
+Most sandboxes one supervisor runs (supervisor.pool.maxInstancesPerMember).
+A node supervisor takes every sandbox the kubelet admits on its node, so the
+node topology always uses the largest cap.
+*/}}
 {{- define "openshell.supervisorMaxInstancesPerMember" -}}
+{{- if include "openshell.supervisorNodeTopology" . -}}
+1024
+{{- else -}}
 {{- include "openshell.supervisorPoolLimit" (dict "root" . "key" "maxInstancesPerMember" "max" 1024 "default" 128) -}}
+{{- end -}}
 {{- end }}
 
 {{/* Most supervisors one gateway replica serves (supervisor.pool.maxMembersPerGateway). */}}
@@ -563,7 +580,9 @@ TOML form.
 {{- fail "supervisor_pool is rendered by the chart; set supervisor.replicas, supervisor.pool, and supervisor.recoveryTimeoutSeconds" -}}
 {{- end -}}
 {{- if include "openshell.supervisorEnabled" . -}}
+{{- if not (include "openshell.supervisorNodeTopology" .) -}}
 {{- include "openshell.validateSupervisorMembers" . -}}
+{{- end -}}
 {{- $table := dict "max_instances_per_member" (int64 (include "openshell.supervisorMaxInstancesPerMember" .)) "max_members_per_gateway" (int64 (include "openshell.supervisorMaxMembersPerGateway" .)) -}}
 {{- $recoveryTimeout := include "openshell.supervisorRecoveryTimeoutSeconds" . -}}
 {{- if $recoveryTimeout -}}
@@ -864,8 +883,8 @@ Validate chart values that Helm would otherwise accept silently.
 {{- $kubernetes := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
 {{- if hasKey $kubernetes "supervisor_topology" -}}
 {{- $topology := get $kubernetes "supervisor_topology" -}}
-{{- if not (has $topology (list "gateway" "workspace")) -}}
-{{- fail "supervisor_topology must be gateway or workspace; omit it to disable the shared supervisor" -}}
+{{- if not (has $topology (list "gateway" "node" "workspace")) -}}
+{{- fail "supervisor_topology must be gateway, node, or workspace; omit it to disable the shared supervisor" -}}
 {{- end -}}
 {{- if eq $topology "workspace" -}}
 {{- fail "supervisor_topology=workspace is not implemented" -}}
@@ -875,22 +894,22 @@ Validate chart values that Helm would otherwise accept silently.
 {{- fail "supervisor_topology requires the kubernetes compute driver" -}}
 {{- end -}}
 {{- if or (get $kubernetes "https_proxy") (get $kubernetes "proxy_ca_bundle") (get $kubernetes "proxy_auth_secret_name") -}}
-{{- fail "supervisor_topology=gateway does not support upstream proxy settings" -}}
+{{- fail (printf "supervisor_topology=%s does not support upstream proxy settings" $topology) -}}
 {{- end -}}
 {{- if .Values.server.disableTls -}}
-{{- fail "supervisor_topology=gateway requires gateway TLS; the supervisor token travels only over TLS" -}}
+{{- fail (printf "supervisor_topology=%s requires gateway TLS; the supervisor token travels only over TLS" $topology) -}}
 {{- end -}}
 {{- if and (eq (get $kubernetes "workspace_mode" | default "shared") "operator") (not (regexMatch "^[A-Za-z0-9][-A-Za-z0-9_./]*==?[-A-Za-z0-9_.]*$" (get $kubernetes "operator_namespace_label" | default ""))) -}}
-{{- fail "supervisor_topology=gateway in operator workspace mode requires operator_namespace_label of the form key=value" -}}
+{{- fail (printf "supervisor_topology=%s in operator workspace mode requires operator_namespace_label of the form key=value" $topology) -}}
 {{- end -}}
 {{- end -}}
 {{- $broker := get (.Values.gatewayConfig | default dict) "openshell.gateway.spiffe_broker" | default dict -}}
-{{- if and (eq (get $kubernetes "supervisor_topology" | default "") "gateway") (get $kubernetes "provider_spiffe_workload_api_socket_path") (empty $broker) -}}
+{{- if and (include "openshell.supervisorEnabled" .) (get $kubernetes "provider_spiffe_workload_api_socket_path") (empty $broker) -}}
 {{- fail "shared supervisor SPIFFE grants require spiffe_broker; remove provider_spiffe_workload_api_socket_path from the shared supervisor" -}}
 {{- end -}}
 {{- if $broker -}}
-{{- if ne (get $kubernetes "supervisor_topology" | default "") "gateway" -}}
-{{- fail "spiffe_broker requires supervisor_topology=gateway" -}}
+{{- if not (include "openshell.supervisorEnabled" .) -}}
+{{- fail "spiffe_broker requires supervisor_topology=gateway or node" -}}
 {{- end -}}
 {{- include "openshell.validateSpiffeBroker" (dict "broker" $broker) -}}
 {{- end -}}
