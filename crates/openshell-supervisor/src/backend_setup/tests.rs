@@ -525,6 +525,22 @@ fn shared_identity_rejection_stops_before_discovery() {
 }
 
 #[tokio::test]
+async fn native_network_never_reads_the_image_policy() {
+    let setup = TestSetup::new();
+    setup.observed.native_network.store(true, Ordering::SeqCst);
+    let discovered = setup
+        .select()
+        .discover_policy(
+            setup.auth.sandbox_bearer_slot().unwrap(),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(discovered, (None, false));
+    assert_eq!(setup.observed.events(), vec!["decode"]);
+}
+
+#[tokio::test]
 async fn attachment_receives_live_supervisor_services() {
     let setup = TestSetup::new();
     let services = setup.services();

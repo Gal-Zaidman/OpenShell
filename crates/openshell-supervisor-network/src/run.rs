@@ -212,6 +212,9 @@ pub struct SandboxInstanceNetwork {
     pub denial_log: DenialLogSource,
     /// Proxy interception CA and trust-file directory.
     pub proxy_tls: ProxyTlsFiles,
+    /// An external enforcer filters the workload's sockets, so the instance
+    /// mediates no DNS or connections.
+    pub native_network: bool,
 }
 
 /// Provisioned proxy CA files and the directory that receives trust files.
@@ -316,6 +319,7 @@ pub async fn run_networking(
         provider_identity,
         denial_log,
         proxy_tls,
+        native_network,
     } = instance;
     // Choose how this instance obtains provider tokens once, for every grant.
     let token_grants: Arc<dyn TokenGrantResolver> = match (provider_identity, gateway.clone()) {
@@ -553,9 +557,14 @@ pub async fn run_networking(
         (None, None)
     };
 
+    let network_mediation_source = network_mediation_source.filter(|_| !native_network);
+
     // Register NAT64 prefixes before any egress path starts, so SSRF checks
-    // classify translated addresses by their embedded IPv4 address.
-    configure_nat64(nat64_prefixes).await;
+    // classify translated addresses by their embedded IPv4 address. A
+    // native-network sandbox starts no egress path.
+    if !native_network {
+        configure_nat64(nat64_prefixes).await;
+    }
 
     // One decision for every policy DNS runtime this supervisor starts.
     let ipv6_egress = crate::policy_dns::Ipv6EgressDecision::resolve(
@@ -586,7 +595,7 @@ pub async fn run_networking(
         None
     };
 
-    let proxy_handle = if matches!(policy.network.mode, NetworkMode::Proxy) {
+    let proxy_handle = if !native_network && matches!(policy.network.mode, NetworkMode::Proxy) {
         let proxy_policy = policy.network.proxy.as_ref().ok_or_else(|| {
             miette::miette!("Network mode is set to proxy but no proxy configuration was provided")
         })?;
@@ -827,4 +836,104 @@ async fn configure_nat64(configured: Vec<Nat64Prefix>) {
         }
     };
     crate::telemetry::egress_emit!(setup.event());
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "production only holds the policy DNS handle to keep it running"
+)]
+mod native_network_tests {
+    use super::*;
+    use openshell_core::policy::{NetworkPolicy, ProxyPolicy};
+    use openshell_isolation_interface::contract::{BackendError, PendingDnsQuery, PendingTcpOpen};
+    use openshell_sandbox_backend::test_support as rpc_test;
+    use std::collections::HashMap;
+
+    struct IdleSource;
+
+    #[async_trait::async_trait]
+    impl rpc_test::NetworkMediationSource for IdleSource {
+        async fn accept_tcp(&self) -> std::result::Result<PendingTcpOpen, BackendError> {
+            std::future::pending().await
+        }
+
+        async fn accept_dns(&self) -> std::result::Result<PendingDnsQuery, BackendError> {
+            std::future::pending().await
+        }
+    }
+
+    async fn start(native_network: bool, tls_dir: &std::path::Path) -> Networking {
+        let mut policy = SandboxPolicy::try_from(ProtoSandboxPolicy::default()).unwrap();
+        policy.network = NetworkPolicy {
+            mode: NetworkMode::Proxy,
+            proxy: Some(ProxyPolicy {
+                http_addr: Some("127.0.0.1:0".parse().unwrap()),
+            }),
+        };
+        let engine = crate::policy_engine::PolicyEngine::from(Arc::new(
+            crate::opa::OpaEngine::from_strings(
+                include_str!("../data/sandbox-policy.rego"),
+                "network_policies: {}\n",
+            )
+            .unwrap(),
+        ));
+        let (_, workspace_rx) = tokio::sync::watch::channel(String::new());
+        run_networking(
+            &policy,
+            None,
+            Some(&engine),
+            None,
+            Arc::new(AtomicU32::new(0)),
+            false,
+            &ProviderCredentialState::from_environment(
+                0,
+                HashMap::default(),
+                HashMap::default(),
+                HashMap::default(),
+            ),
+            SandboxInstanceNetwork {
+                proxy_tls: ProxyTlsFiles {
+                    directory: Some(tls_dir.to_path_buf()),
+                    ..Default::default()
+                },
+                native_network,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            AgentProposals::new(false),
+            workspace_rx,
+            &crate::upstream_proxy::UpstreamProxyArgs::default(),
+            None,
+            PolicyDnsIpv6Egress::default(),
+            Vec::new(),
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            Some(rpc_test::network(Arc::new(IdleSource))),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_network_starts_no_proxy_or_policy_dns_but_writes_trust_files() {
+        let tls_dir = tempfile::tempdir().unwrap();
+        let networking = start(true, tls_dir.path()).await;
+        assert!(networking.proxy.is_none());
+        assert!(networking._mediated_policy_dns.is_none());
+        assert!(networking.ca_file_paths.is_some());
+    }
+
+    #[tokio::test]
+    async fn mediated_network_starts_the_proxy_and_policy_dns() {
+        let tls_dir = tempfile::tempdir().unwrap();
+        let networking = start(false, tls_dir.path()).await;
+        assert!(networking.proxy.is_some());
+        assert!(networking._mediated_policy_dns.is_some());
+    }
 }
