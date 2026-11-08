@@ -303,7 +303,7 @@ fn compose_canonical_process_environment(
     strip_proxy_env(cmd);
     // In interception mode OpenShell trust is authoritative. In direct
     // additional-CA mode, retain all caller values and only fill gaps.
-    if let Some((ca_cert_path, combined_bundle_path)) = ca_paths {
+    if let Some((_, combined_bundle_path)) = ca_paths {
         // Provider credentials are injected before this point. Reassert
         // caller TLS values in additive mode so a provider environment
         // cannot accidentally replace a caller-selected trust store.
@@ -318,7 +318,6 @@ fn compose_canonical_process_environment(
             }
         }
         for (key, value) in child_env::tls_env_vars_for_mode(
-            ca_cert_path,
             combined_bundle_path,
             tls_environment_mode,
             user_environment,
@@ -1570,9 +1569,7 @@ mod tests {
             PathBuf::from("/etc/openshell-tls/ca-bundle.pem"),
         );
         let openshell_trust: HashMap<&str, String> =
-            child_env::tls_env_vars(&ca_paths.0, &ca_paths.1)
-                .into_iter()
-                .collect();
+            child_env::tls_env_vars(&ca_paths.1).into_iter().collect();
         let declared = HashMap::from([("SSL_CERT_FILE".to_string(), "/caller.pem".to_string())]);
         let provider_env = HashMap::from([
             ("SSL_CERT_FILE".to_string(), "/provider.pem".to_string()),

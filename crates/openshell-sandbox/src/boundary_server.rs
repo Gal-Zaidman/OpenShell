@@ -276,7 +276,8 @@ mod linux {
         }
         crate::managed_children::start_orphan_reaper()
             .map_err(|error| format!("start sandbox orphan reaper: {error}"))?;
-        let (launcher, listener) = crate::linux::workload_launcher::start()
+        let native_network = announce_native_network(&config.resource_claims);
+        let (launcher, listener) = crate::linux::workload_launcher::start_with(native_network)
             .map_err(|error| format!("start sandbox workload launcher: {error}"))?;
         let protected_control_port = match &config.listener {
             BoundaryListenerConfig::TlsTcp { address, .. } => Some(address.port()),
@@ -506,6 +507,25 @@ mod linux {
         tls: &openshell_sandbox_backend::boundary_protocol::SandboxTlsServerConfig,
     ) -> bool {
         tls.certificate_chain_path.is_absolute() && tls.private_key_path.is_absolute()
+    }
+
+    /// Whether the claims select native-network mode, fixed for the sandbox's
+    /// life.
+    fn announce_native_network(claims: &std::collections::BTreeMap<String, String>) -> bool {
+        let native_network = openshell_sandbox_backend::native_network_claimed(claims);
+        if native_network {
+            openshell_ocsf::ocsf_emit!(
+                openshell_ocsf::ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
+                    .severity(openshell_ocsf::SeverityId::Informational)
+                    .status(openshell_ocsf::StatusId::Success)
+                    .state(openshell_ocsf::StateId::Enabled, "native_network")
+                    .message(
+                        "Native-network mode enabled; an external enforcer filters workload connections",
+                    )
+                    .build()
+            );
+        }
+        native_network
     }
 
     fn validate_runtime_resource_claims(config: &BoundaryConfig) -> Result<(), String> {
@@ -5825,6 +5845,38 @@ mod linux {
                 child_env: std::collections::HashMap::new(),
             };
             assert!(allows_runtime_supplementary_groups(&config));
+        }
+
+        #[test]
+        fn native_network_is_announced_only_when_claimed() {
+            let claim = openshell_sandbox_backend::NATIVE_NETWORK_RESOURCE_CLAIM;
+            for (claims, expected) in [
+                (std::collections::BTreeMap::new(), false),
+                (
+                    std::collections::BTreeMap::from([(claim.to_string(), "false".to_string())]),
+                    false,
+                ),
+                (
+                    std::collections::BTreeMap::from([(claim.to_string(), "true".to_string())]),
+                    true,
+                ),
+            ] {
+                let capture = openshell_ocsf::test_support::OcsfCapture::default();
+                let _capture = capture.install();
+                assert_eq!(announce_native_network(&claims), expected);
+                let events = capture.json_events();
+                if expected {
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(events[0]["class_uid"], 5019);
+                    assert!(
+                        events[0]["message"]
+                            .as_str()
+                            .is_some_and(|message| message.contains("Native-network mode enabled"))
+                    );
+                } else {
+                    assert!(events.is_empty());
+                }
+            }
         }
 
         #[test]

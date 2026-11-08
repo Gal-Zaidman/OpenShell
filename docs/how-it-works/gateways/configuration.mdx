@@ -248,8 +248,20 @@ redeploy the gateway and then stop/start every affected sandbox.
 
 ## Native Network Mode
 
-With `[openshell.drivers.kubernetes.external_enforcer]` configured, an external
-enforcer on the sandbox network enforces each new sandbox's network policy.
+With `[openshell.drivers.kubernetes.external_enforcer]` configured, every new
+sandbox runs in native-network mode. An external enforcer on the sandbox
+network enforces the sandbox's network policy, and the sandbox doesn't mediate
+the agent's sockets: the agent opens TCP and UDP sockets over IPv4 and IPv6
+directly, and the enforcer filters them. The sandbox and supervisor Multus
+networks exist only under this table, so no configuration attaches a sandbox to
+a network that bypasses both the supervisor and an enforcer. Agents see these
+differences:
+
+- DNS goes to the enforcer's resolvers in `network.sandbox.nameservers`.
+- A connection to a blocked destination times out instead of failing with a
+  permission error.
+- Denied connections produce no policy proposals.
+- The agent trace relay is off.
 
 The mode works with `supervisor_topology = "gateway"` or `"node"`, and requires
 `config_delivery_mode = "poll"`; the gateway refuses to start otherwise. In the
@@ -295,6 +307,30 @@ The enforcer runs the policy's middleware, not the supervisor. Register only
 middleware the enforcer serves under `[[openshell.supervisor.middleware]]`.
 The gateway rejects policies that use built-in `openshell/` middleware in this
 mode.
+
+The mode is safe only when the deployment guarantees all of the following:
+
+1. Every packet leaving the sandbox Pod, of any IP protocol, is checked against
+   the sandbox's policy, and everything else is dropped.
+2. The Pod's source MAC and IP addresses are pinned, so spoofed packets are
+   dropped.
+3. Nothing can open a new connection into the sandbox Pod.
+4. Traffic between sandboxes is dropped.
+5. The only supervisor address the Pod can reach is its own supervisor's
+   runtime port, and new connections to it are rate-limited per sandbox.
+6. When the policy uses TLS interception, the enforcer terminates TLS and
+   publishes the CA that sandboxes trust. Trust it with
+   [`additional_ca_bundle`](#additional-destination-cas).
+7. The workload network doesn't enforce Kubernetes NetworkPolicy. The driver
+   writes a deny-all egress NetworkPolicy for every workload Pod, which would
+   block all of the agent's traffic.
+8. Only sandbox Pods request the workload network's `resource`. The enforcer
+   identifies a sandbox's network interface by the Pod that holds it.
+
+A stopped sandbox whose next runtime launches in native-network mode uses the
+network its stored Pod template names. Recreate sandboxes created before the
+workload network was set or before the gateway ran in native-network mode;
+their policy updates never become current.
 
 ## Migrate to schema version 2
 
