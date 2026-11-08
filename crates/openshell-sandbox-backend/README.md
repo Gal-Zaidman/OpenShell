@@ -197,7 +197,8 @@ preface: `OSRP`, version `1`, a length byte, and an opaque route handle of 16
 to 64 lowercase letters, digits, or hyphens. The handle is untrusted; it only
 selects which instance's generation-pinned TLS identity the supervisor then
 demands. Unknown, removed, and replaced handles are closed before any
-handshake. Handshakes are bounded globally and per route, and an
+handshake. Handshakes are bounded globally and per route, each source address
+keeps one handshake outside the global bound, and an
 authenticated connection only fills its own instance's spare queue. A routed
 instance waits up to its configured initial attachment budget (five minutes
 by default) for its first connection, since it is registered before its
