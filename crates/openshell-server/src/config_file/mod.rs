@@ -514,7 +514,7 @@ impl OtlpConfig {
 
     /// Bytes of TLS files sent to supervisors, counting files shared by
     /// several exports once.
-    fn supervisor_tls_bytes(&self) -> usize {
+    pub fn supervisor_tls_bytes(&self) -> usize {
         crate::otel_tracing::supervisor_otlp_tls(Some(self))
             .materials
             .iter()
