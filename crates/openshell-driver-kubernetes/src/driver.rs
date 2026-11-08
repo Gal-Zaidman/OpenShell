@@ -6,8 +6,8 @@
 use crate::config::{
     DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_SANDBOX_UID, DEFAULT_WORKSPACE_STORAGE_SIZE,
     KubernetesComputeConfig, KubernetesControlConnection, OperatorNamespaceAllowlist,
-    WorkspaceMode, is_dns_1123_label, managed_namespace, managed_namespace_prefix,
-    validate_managed_namespace_name,
+    SupervisorTopology, WorkspaceMode, is_dns_1123_label, managed_namespace,
+    managed_namespace_prefix, validate_managed_namespace_name,
 };
 use crate::isolation::{
     BOUNDARY_PAIR_LABEL, BOUNDARY_ROLE_LABEL, KubernetesControlPath,
@@ -1344,14 +1344,18 @@ impl KubernetesComputeDriver {
             .zip(supervision.clone())
             .map(|(config, supervision)| SharedSupervisor::new(config, supervision));
         if let Some(shared) = &shared_supervisor {
+            let node_topology = config.supervisor_topology == Some(SupervisorTopology::Node);
             shared
                 .supervision()
                 .controller()
                 .require_host_identity(HostAccount {
                     namespace: shared.config().service_namespace.clone(),
                     service_account: shared.config().service_account_name.clone(),
-                    identity_required: shared.config().require_identity_token,
+                    identity_required: shared.config().require_identity_token || node_topology,
                 });
+            if node_topology {
+                shared.supervision().controller().bind_members_to_nodes();
+            }
             shared.spawn_token_secret_writer(client.clone(), shutdown_rx.clone());
         }
         if shared_supervisor.is_some() && !config.supervisor_otlp.is_empty() {
@@ -4178,6 +4182,11 @@ impl KubernetesComputeDriver {
                 .map_err(KubernetesDriverError::from_kube)?;
             }
             GenerationLaunchTarget::Shared { shared, route, .. } => {
+                if self.config.supervisor_topology == Some(SupervisorTopology::Node) {
+                    return Err(KubernetesDriverError::Precondition(
+                        "supervisor_topology=node cannot launch sandboxes yet: placement on the workload node's supervisor is not implemented".to_string(),
+                    ));
+                }
                 self.create_generation_image_pull_secrets(
                     namespace,
                     names,

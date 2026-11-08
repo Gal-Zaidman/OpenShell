@@ -62,9 +62,14 @@ impl SupervisorTokenAuthenticator {
         self
     }
 
-    /// Resolved only after the supervisor token verified, so callers without
-    /// it can't trigger a `TokenReview`.
-    async fn resolve_identity(&self, headers: &http::HeaderMap) -> Result<(), AuthRejection> {
+    /// The node the supervisor's Pod runs on, or `None` for a supervisor
+    /// that sent no identity token where none is required. Resolved only
+    /// after the supervisor token verified, so callers without it can't
+    /// trigger a `TokenReview`.
+    async fn resolve_identity(
+        &self,
+        headers: &http::HeaderMap,
+    ) -> Result<Option<String>, AuthRejection> {
         let refuse = |reason, message: &str| {
             AuthRejection::new(
                 AuthMechanism::SupervisorToken,
@@ -89,9 +94,9 @@ impl SupervisorTokenAuthenticator {
                     "supervisor identity token is required",
                 ));
             }
-            return Ok(());
+            return Ok(None);
         };
-        resolver
+        let identity = resolver
             .resolve(token)
             .await
             .map_err(|rejection| {
@@ -104,13 +109,18 @@ impl SupervisorTokenAuthenticator {
                     ),
                 )
             })?
-            .map(|_| ())
             .ok_or_else(|| {
                 refuse(
                     AuthFailureReason::InvalidCredential,
                     "supervisor identity token is invalid",
                 )
-            })
+            })?;
+        identity.node_name.map(Some).ok_or_else(|| {
+            refuse(
+                AuthFailureReason::InvalidCredential,
+                "supervisor identity token names an unscheduled pod",
+            )
+        })
     }
 }
 
@@ -139,13 +149,14 @@ impl Authenticator for SupervisorTokenAuthenticator {
             return Ok(Authentication::NotApplicable);
         }
         let authenticated = self.authority.verify_supervisor_token(token)?;
-        self.resolve_identity(headers).await?;
+        let node = self.resolve_identity(headers).await?;
         Ok(Authentication::Accepted(Principal::Supervisor(
             SupervisorPrincipal {
                 identity: HostIdentity {
                     subject: authenticated.subject,
                     token_id: authenticated.token_id.to_string(),
                     expires_at: authenticated.expires_at,
+                    node,
                 },
             },
         )))
@@ -191,17 +202,19 @@ mod tests {
         headers
     }
 
-    fn resolving() -> Arc<FakeGatewayPeerResolver> {
+    fn resolving(node_name: Option<&str>) -> Arc<FakeGatewayPeerResolver> {
         Arc::new(FakeGatewayPeerResolver::returning(Ok(Some(
             crate::auth::peer::ResolvedGatewayPeerIdentity {
                 pod_name: "openshell-supervisor-abc".to_string(),
                 pod_uid: "uid".to_string(),
+                node_name: node_name.map(ToString::to_string),
             },
         ))))
     }
 
     fn accepting(gateway: Arc<SandboxSessionJwtAuthority>) -> SupervisorTokenAuthenticator {
-        SupervisorTokenAuthenticator::new(gateway).with_identity_resolver(resolving(), true)
+        SupervisorTokenAuthenticator::new(gateway)
+            .with_identity_resolver(resolving(Some("node-a")), true)
     }
 
     #[tokio::test]
@@ -224,6 +237,7 @@ mod tests {
                 );
                 assert_eq!(supervisor.identity.token_id, minted.token_id.to_string());
                 assert_eq!(supervisor.identity.expires_at, minted.expires_at);
+                assert_eq!(supervisor.identity.node.as_deref(), Some("node-a"));
             }
             other => panic!("unexpected outcome {other:?}"),
         }
@@ -290,7 +304,7 @@ mod tests {
         let minted = gateway
             .mint_supervisor_token(Duration::from_mins(15))
             .unwrap();
-        let resolver = resolving();
+        let resolver = resolving(Some("node-a"));
         let authenticator = SupervisorTokenAuthenticator::new(gateway.clone())
             .with_identity_resolver(resolver.clone(), true);
 
@@ -310,17 +324,20 @@ mod tests {
         assert_eq!(missing.reason, AuthFailureReason::MissingCredential);
         assert_eq!(missing.status.code(), tonic::Code::Unauthenticated);
 
-        // Unless required, a supervisor without an identity token attaches,
-        // but one it sends is still verified.
+        // Unless required, a supervisor without an identity token attaches
+        // with no node, but one it sends is still verified.
         let optional = SupervisorTokenAuthenticator::new(gateway.clone())
             .with_identity_resolver(resolver.clone(), false);
-        assert!(matches!(
-            optional
-                .authenticate(&headers(minted.token.expose_secret()), ATTACH)
-                .await
-                .unwrap(),
-            Authentication::Accepted(_)
-        ));
+        match optional
+            .authenticate(&headers(minted.token.expose_secret()), ATTACH)
+            .await
+            .unwrap()
+        {
+            Authentication::Accepted(Principal::Supervisor(supervisor)) => {
+                assert_eq!(supervisor.identity.node, None);
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
         assert_eq!(resolver.seen_tokens.lock().unwrap().len(), 1);
         assert!(
             SupervisorTokenAuthenticator::new(gateway.clone())
@@ -360,12 +377,19 @@ mod tests {
             .expect_err("a gateway without a supervisor account accepts no supervisor");
         assert_eq!(unconfigured.reason, AuthFailureReason::InvalidCredential);
 
-        let unknown = SupervisorTokenAuthenticator::new(gateway)
+        let unknown = SupervisorTokenAuthenticator::new(gateway.clone())
             .with_identity_resolver(Arc::new(FakeGatewayPeerResolver::returning(Ok(None))), true)
             .authenticate(&headers, ATTACH)
             .await
             .expect_err("an identity token for another account must be refused");
         assert_eq!(unknown.reason, AuthFailureReason::InvalidCredential);
         assert_eq!(unknown.status.code(), tonic::Code::Unauthenticated);
+
+        let unscheduled = SupervisorTokenAuthenticator::new(gateway)
+            .with_identity_resolver(resolving(None), true)
+            .authenticate(&headers, ATTACH)
+            .await
+            .expect_err("an unscheduled pod proves no node");
+        assert_eq!(unscheduled.mechanism, AuthMechanism::SupervisorToken);
     }
 }
