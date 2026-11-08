@@ -989,6 +989,7 @@ Available task variants:
 | `e2e:kubernetes:shared-supervisor-ha` | Two-replica shared supervisor pool behind two gateway replicas on PostgreSQL: kills the member that owns a sandbox and checks the sandbox is adopted, not restarted; crashes and restarts gateways and checks each sandbox's session stays on its supervisor's gateway |
 | `e2e:kubernetes:shared-supervisor-scaling` | One-member shared supervisor pool: scales it to two members and back with `helm upgrade`, checking sandboxes stay running and the removed member hands its sandboxes off |
 | `e2e:kubernetes:shared-supervisor-node` | One shared supervisor per node on two schedulable nodes: checks each sandbox runs under its node's supervisor, a replaced supervisor re-adopts its node's sandboxes, and a supervisor claiming another node is refused |
+| `e2e:kubernetes:additional-ca-shared` | Additional destination CA with a one-member shared supervisor pool: checks the bundle reaches sandboxes without a ConfigMap or mount, and that removing it applies after a gateway restart and sandbox stop/start |
 | `e2e:kubernetes:tracing` | Deploys a Jaeger collector, exports gateway traces to it, and fails unless Jaeger receives gateway and Kubernetes compute-driver spans for a new sandbox. The only Kubernetes lane that exports traces |
 
 Kubernetes e2e environment variables:
@@ -1002,6 +1003,7 @@ Kubernetes e2e environment variables:
 | `OPENSHELL_E2E_KUBE_CONFORMANCE` | `0` skips the conformance suites that otherwise run before the lane's Rust tests |
 | `OPENSHELL_E2E_KUBE_JAEGER` | `1` deploys a Jaeger collector, points gateway OTLP export at it, and sets `OPENSHELL_E2E_JAEGER_QUERY_URL` to its query API. Unset, the gateway exports no traces |
 | `OPENSHELL_E2E_KUBE_TLS` | `1` reaches the gateway over mTLS through the port-forward; pair it with an overlay that keeps gateway TLS on, such as `ci/values-tls-port-forward.yaml` |
+| `OPENSHELL_E2E_KUBE_SUPERVISOR_TOPOLOGY` | `gateway` tells the `additional_ca` test the release uses shared supervisors, such as with `ci/values-supervisor.yaml` |
 | `OPENSHELL_E2E_KUBERNETES_FEATURES` | Cargo feature flags (default: `e2e,e2e-host-gateway,e2e-kubernetes`) |
 | `IMAGE_TAG` | Gateway/supervisor image tag (default: `latest` for existing clusters) |
 | `OPENSHELL_REGISTRY` | Image registry prefix (default: `ghcr.io/ai-openshell/openshell`) |
