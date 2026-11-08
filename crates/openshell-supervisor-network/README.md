@@ -43,6 +43,10 @@ several instances serves
 `/v1/denials` from a per-instance `SandboxInstanceDenialLog` instead of the shared
 shorthand log files.
 
+`SandboxInstanceNetwork.native_network` means an external enforcer filters the
+workload's sockets. `run_networking` then starts neither mediated policy DNS
+nor the egress proxy, but still writes the trust files.
+
 ## Policy DNS expiry
 
 Synthetic identities remain allocated after their DNS mappings expire. New

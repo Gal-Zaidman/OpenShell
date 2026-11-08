@@ -1371,14 +1371,19 @@ pub async fn run_sandbox_instance(
     // The agent trace relay must exist before networking starts so the
     // handler is installed when the first staged connection arrives, and
     // before attach so the agent spec can tell the boundary whether to point
-    // workload SDKs at it.
-    let (mut otlp_relay, otlp_reserved_destination) = otlp_relay::activate(
-        otlp_agent_endpoint,
-        otlp_agent_protocol,
-        auth_bundle.agent_otlp().headers.cloned(),
-        auth_bundle.agent_otlp().tls.cloned(),
-        sandbox_id.clone(),
-    );
+    // workload SDKs at it. No proxy runs in native-network mode, so a
+    // relay address would only time out.
+    let (mut otlp_relay, otlp_reserved_destination) = if native_network {
+        (None, None)
+    } else {
+        otlp_relay::activate(
+            otlp_agent_endpoint,
+            otlp_agent_protocol,
+            auth_bundle.agent_otlp().headers.cloned(),
+            auth_bundle.agent_otlp().tls.cloned(),
+            sandbox_id.clone(),
+        )
+    };
 
     // Construct the selected client only after shared policy and credential
     // setup has completed. Keep live credentials and later CA publication in
@@ -1513,6 +1518,7 @@ pub async fn run_sandbox_instance(
                 provider_identity,
                 denial_log,
                 proxy_tls,
+                native_network,
             },
             denial_tx,
             activity_tx,

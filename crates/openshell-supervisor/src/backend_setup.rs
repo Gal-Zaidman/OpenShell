@@ -28,8 +28,8 @@ pub struct LaunchIdentity {
     pub workload_identity: ResolvedWorkloadIdentity,
     /// Preserve driver-fixed VM selectors during shared startup and reload.
     pub vm_policy_identity: Option<super::VmPolicyIdentity>,
-    /// The descriptor claims native-network mode: an external enforcer is a
-    /// second party to the sandbox's configuration.
+    /// An external enforcer filters the workload's connections, so startup
+    /// skips policy DNS, the egress proxy and the agent trace relay.
     pub native_network: bool,
 }
 
@@ -166,11 +166,16 @@ impl SelectedBackend {
 
     /// Delegate image discovery only after shared name and identity checks.
     /// Callers may retry this read; discovery cannot authorize workload launch.
+    /// Native-network mode never reads the image's policy, so a sandbox
+    /// without one gets the restrictive default.
     pub async fn discover_policy(
         &self,
         bearer: SessionBearerTokenSlot,
         attach_request_timeout: std::time::Duration,
     ) -> Result<(Option<String>, bool)> {
+        if self.native_network() {
+            return Ok((None, false));
+        }
         self.prepared
             .discover_policy(bearer, attach_request_timeout)
             .await
