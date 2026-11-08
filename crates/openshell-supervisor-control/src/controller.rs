@@ -481,7 +481,8 @@ impl SupervisorHostController {
     }
 
     /// Accept only supervisors whose pool member ID is the node their
-    /// identity token proves. Call it before any host attaches.
+    /// identity token proves, and keep unpinned instances off them. Call it
+    /// before any host attaches.
     pub fn bind_members_to_nodes(&self) {
         self.inner
             .members_bound_to_nodes
