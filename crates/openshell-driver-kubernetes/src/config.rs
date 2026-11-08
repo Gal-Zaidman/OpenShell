@@ -220,10 +220,13 @@ where
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorTopology {
     Gateway,
+    /// One shared supervisor per node, serving the sandboxes whose workload
+    /// Pods run on that node.
+    Node,
     Workspace,
 }
 
-/// The supervisor Helm deploys for the gateway topology.
+/// The supervisor Helm deploys for the gateway or node topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSupervisorConfig {
@@ -705,16 +708,23 @@ impl KubernetesComputeConfig {
         match self.supervisor_topology {
             None => {
                 if self.shared_supervisor.is_some() {
-                    return Err("shared_supervisor requires supervisor_topology=gateway".into());
+                    return Err(
+                        "shared_supervisor requires supervisor_topology=gateway or node".into(),
+                    );
                 }
                 Ok(())
             }
             Some(SupervisorTopology::Workspace) => {
                 Err("supervisor_topology=workspace is not implemented".into())
             }
-            Some(SupervisorTopology::Gateway) => {
+            Some(topology @ (SupervisorTopology::Gateway | SupervisorTopology::Node)) => {
+                let topology_name = if topology == SupervisorTopology::Node {
+                    "node"
+                } else {
+                    "gateway"
+                };
                 let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
-                    "supervisor_topology=gateway requires shared_supervisor".to_string()
+                    format!("supervisor_topology={topology_name} requires shared_supervisor")
                 })?;
                 shared.validate()?;
                 if self.sandbox_runtime.app_listener.common.enabled
@@ -726,10 +736,9 @@ impl KubernetesComputeConfig {
                     || self.proxy_auth_secret_name.is_some()
                     || self.proxy_ca_bundle.is_some()
                 {
-                    return Err(
-                        "supervisor_topology=gateway does not support upstream proxy settings"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "supervisor_topology={topology_name} does not support upstream proxy settings"
+                    ));
                 }
                 Ok(())
             }

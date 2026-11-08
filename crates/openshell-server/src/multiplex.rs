@@ -3900,6 +3900,7 @@ mod tests {
                     subject: "openshell-supervisor:test".to_string(),
                     token_id: "token".to_string(),
                     expires_at: i64::MAX,
+                    node: None,
                 },
             });
             let supervisor_chain = || {
