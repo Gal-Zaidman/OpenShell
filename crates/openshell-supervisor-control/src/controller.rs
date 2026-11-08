@@ -30,7 +30,7 @@
 //! at once.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -83,6 +83,8 @@ pub struct HostIdentity {
     /// `exp` of the supervisor token (Unix seconds). The gateway ends the
     /// stream when it passes; the host reconnects with a renewed token.
     pub expires_at: i64,
+    /// Node the host's identity token proves its Pod runs on.
+    pub node: Option<String>,
 }
 
 /// Metadata header carrying a host's pod-bound projected `ServiceAccount`
@@ -367,6 +369,8 @@ struct Inner {
     gateway_replicas: AtomicUsize,
     /// Set by [`SupervisorHostController::require_host_identity`].
     supervisor_account: Mutex<Option<HostAccount>>,
+    /// Set by [`SupervisorHostController::bind_members_to_nodes`].
+    members_bound_to_nodes: AtomicBool,
 }
 
 /// The Kubernetes `ServiceAccount` whose pod-bound tokens prove that a
@@ -431,6 +435,7 @@ impl SupervisorHostController {
                 limits: Mutex::new(PoolLimits::default()),
                 gateway_replicas: AtomicUsize::new(1),
                 supervisor_account: Mutex::new(None),
+                members_bound_to_nodes: AtomicBool::new(false),
             }),
         }
     }
@@ -472,6 +477,20 @@ impl SupervisorHostController {
     #[must_use]
     pub fn host_account(&self) -> Option<HostAccount> {
         lock(&self.inner.supervisor_account).clone()
+    }
+
+    /// Accept only supervisors whose pool member ID is the node their
+    /// identity token proves. Call it before any host attaches.
+    pub fn bind_members_to_nodes(&self) {
+        self.inner
+            .members_bound_to_nodes
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::bind_members_to_nodes`] was called.
+    #[must_use]
+    pub fn members_bound_to_nodes(&self) -> bool {
+        self.inner.members_bound_to_nodes.load(Ordering::Relaxed)
     }
 
     /// Tell attaching hosts to dial their sandbox sessions to `peer_endpoint`.
@@ -917,6 +936,9 @@ impl SupervisorHostController {
             return Err(Status::failed_precondition(MISSING_MEMBER));
         };
         validate_member(member).map_err(Status::invalid_argument)?;
+        if self.members_bound_to_nodes() {
+            validate_node(identity.node.as_deref(), &member.member_id)?;
+        }
         let member_id = member.member_id.clone();
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
         let home = home(&member_id, hello.accepts_redirect);
@@ -1369,6 +1391,18 @@ pub fn redirect(peer_endpoint: String) -> HostGatewayMessage {
     }
 }
 
+/// A node supervisor's member ID is its node name, so the node its token
+/// proves must be that member.
+fn validate_node(node: Option<&str>, member_id: &str) -> Result<(), Status> {
+    if node == Some(member_id) {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "the shared supervisor's pool member id is not the node its identity token proves",
+        ))
+    }
+}
+
 /// Check a pool member's identity, naming the setting that is wrong.
 fn validate_member(member: &PoolMember) -> Result<(), &'static str> {
     let valid = |value: &str| {
@@ -1580,6 +1614,7 @@ mod tests {
             subject: "openshell-supervisor:test".to_string(),
             token_id: "token".to_string(),
             expires_at: i64::MAX,
+            node: None,
         }
     }
 

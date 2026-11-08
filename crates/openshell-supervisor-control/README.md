@@ -22,7 +22,8 @@ re-implementing the control contracts.
   `HOST_IDENTITY_TOKEN_HEADER` with `SUPERVISOR_IDENTITY_TOKEN_AUDIENCE`,
   prove that a supervisor token's holder is a supervisor Pod;
   `HostAccount.identity_required` refuses a supervisor token without one.
-  One session per
+  After `bind_members_to_nodes`, a supervisor's member ID must also be the
+  node its identity token proves (`HostIdentity.node`). One session per
   member: a newer connection epoch of the same member process or a new
   process of the member supersedes its stream, a delayed older hello is refused, and reports
   from superseded streams, acks of revisions never sent, regressing acks,
