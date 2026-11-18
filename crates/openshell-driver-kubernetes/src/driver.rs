@@ -440,6 +440,25 @@ impl GenerationLaunchTarget {
     }
 }
 
+/// A generation whose bootstrap Secret exists, ready to launch once its node
+/// is known.
+struct PreparedGeneration {
+    namespace: String,
+    cr_name: String,
+    sandbox_api: AgentSandboxApi,
+    sandbox_id: String,
+    cr_uid: String,
+    names: SandboxRuntimeNames,
+    launch_authentication: openshell_core::jwt::SandboxLaunchAuthentication,
+    staged: StagedBootstrapMaterial,
+    runtime_descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
+    proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
+    target: GenerationLaunchTarget,
+    admission_object: DynamicObject,
+    workload_pod_uid: String,
+    workload_pod_name: String,
+}
+
 /// Where workload runtimes reach the gateway's shared supervisor.
 struct SharedSupervisorTarget {
     namespace: String,
@@ -735,6 +754,7 @@ const POD_UID_EXTRA: &str = "authentication.kubernetes.io/pod-uid";
 const GPU_RESOURCE_NAME: &str = "nvidia.com/gpu";
 const SPIFFE_WORKLOAD_API_VOLUME_NAME: &str = "spiffe-workload-api";
 
+#[derive(Clone)]
 struct AgentSandboxApi {
     api: Api<DynamicObject>,
     resource: ApiResource,
@@ -4016,25 +4036,6 @@ impl KubernetesComputeDriver {
         let workload_pod_name = workload_pod.metadata.name.clone().ok_or_else(|| {
             KubernetesDriverError::Message("workload Pod has no name".to_string())
         })?;
-        // A node supervisor serves only its own node, so the scheduler picks
-        // the node first. The missing bootstrap Secret keeps the ungated Pod
-        // from running until the launch is placed.
-        let node_member = if matches!(target, GenerationLaunchTarget::Shared { .. })
-            && self.config.supervisor_topology == Some(SupervisorTopology::Node)
-        {
-            remove_scheduling_gates(&pods, &workload_pod_name).await?;
-            Some(
-                wait_for_workload_node(
-                    &pods,
-                    &workload_pod_name,
-                    &workload_pod_uid,
-                    NODE_SCHEDULING_TIMEOUT,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
         let mut annotations = serde_json::json!({
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: workload_pod_uid.clone(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: fence_uid.clone(),
@@ -4042,9 +4043,6 @@ impl KubernetesComputeDriver {
         });
         if let GenerationLaunchTarget::Dedicated { pod_uid, .. } = &target {
             annotations[ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID] = pod_uid.clone().into();
-        }
-        if let Some(member) = &node_member {
-            annotations[ANNOTATION_SUPERVISOR_MEMBER] = member.clone().into();
         }
         if let Some(policy) = target.control_policy() {
             annotations[ANNOTATION_SANDBOX_RUNTIME_CONTROL_POLICY_UID] = policy.uid.clone().into();
@@ -4119,8 +4117,8 @@ impl KubernetesComputeDriver {
             workload_pod_uid: workload_pod_uid.clone(),
             workload_pod_uid_path: PathBuf::from(SANDBOX_POD_UID_PATH),
             supervisor: supervisor_claim,
-            egress_policy_uid: fence_uid.clone(),
-            egress_policy_resource_version: fence_resource_version.clone(),
+            egress_policy_uid: fence_uid,
+            egress_policy_resource_version: fence_resource_version,
             control_path,
             sandbox_tls: SandboxTlsServerConfig {
                 certificate_chain_path: PathBuf::from(BOUNDARY_CERTIFICATE_PATH),
@@ -4137,7 +4135,6 @@ impl KubernetesComputeDriver {
         .provision()
         .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
         let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
-        let instance_owner = workload_owner.clone();
         let sandbox_secret = sandbox_bootstrap_secret(
             namespace,
             names,
@@ -4150,17 +4147,195 @@ impl KubernetesComputeDriver {
             tls.private_key_pem.into_bytes(),
             workload_owner.clone(),
         );
-        let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
-        if node_member.is_none() {
-            secrets
-                .create(&PostParams::default(), &sandbox_secret)
-                .await
-                .map_err(KubernetesDriverError::from_kube)?;
+        Api::<Secret>::namespaced(self.client.clone(), namespace)
+            .create(&PostParams::default(), &sandbox_secret)
+            .await
+            .map_err(KubernetesDriverError::from_kube)?;
+        if matches!(target, GenerationLaunchTarget::Shared { .. }) {
+            self.create_generation_image_pull_secrets(
+                namespace,
+                names,
+                sandbox_id,
+                vec![workload_owner],
+            )
+            .await?;
         }
+
+        let generation = PreparedGeneration {
+            namespace: namespace.to_string(),
+            cr_name: cr_name.to_string(),
+            sandbox_api: sandbox_api.clone(),
+            sandbox_id: sandbox_id.to_string(),
+            cr_uid: cr_uid.to_string(),
+            names: names.clone(),
+            launch_authentication: launch_authentication.clone(),
+            staged,
+            runtime_descriptor: provisioned.runtime_descriptor,
+            proxy_ca,
+            target,
+            admission_object,
+            workload_pod_uid,
+            workload_pod_name,
+        };
+        // A node supervisor serves only its own node, so the scheduler picks
+        // the node first. Until the launch places the route there, the
+        // runtime's dials are refused and the workload doesn't start.
+        if let GenerationLaunchTarget::Shared { route, .. } = &generation.target
+            && self.config.supervisor_topology == Some(SupervisorTopology::Node)
+        {
+            let placement = SupervisorPlacement::Shared {
+                route: route.clone(),
+            };
+            remove_scheduling_gates(&pods, &generation.workload_pod_name).await?;
+            tokio::spawn(Box::pin(
+                self.clone().launch_on_scheduled_node(generation, placement),
+            ));
+            return Ok(());
+        }
+        Box::pin(self.launch_sandbox_runtime_generation(generation, None)).await
+    }
+
+    /// Finish a node-topology launch once the scheduler binds the workload
+    /// Pod. A failed launch rolls the bootstrap back as a stale one would be.
+    async fn launch_on_scheduled_node(
+        self,
+        generation: PreparedGeneration,
+        placement: SupervisorPlacement,
+    ) {
+        let bootstrap_grace = Duration::from_secs(self.config.runtime_bootstrap_grace_seconds);
+        let deadline = tokio::time::Instant::now() + bootstrap_grace;
+        let sandbox_api = generation.sandbox_api.clone();
+        let cr_name = generation.cr_name.clone();
+        let cr_uid = generation.cr_uid.clone();
+        let workload_pod_uid = generation.workload_pod_uid.clone();
+        let pods = Api::<Pod>::namespaced(self.client.clone(), &generation.namespace);
+        let scheduled_or_replaced =
+            |pod: Option<&Pod>| workload_pod_scheduled_or_replaced(pod, &workload_pod_uid);
+        let pod = loop {
+            match tokio::time::timeout_at(
+                deadline,
+                await_condition(
+                    pods.clone(),
+                    &generation.workload_pod_name,
+                    scheduled_or_replaced,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(pod)) => break pod,
+                Err(_) => {
+                    warn!(
+                        sandbox = cr_name,
+                        "the workload Pod was not scheduled within the bootstrap grace; the stale bootstrap will be rolled back"
+                    );
+                    return;
+                }
+                Ok(Err(error)) => {
+                    debug!(%error, sandbox = cr_name, "workload Pod scheduling watch failed; retrying");
+                    tokio::time::sleep_until(
+                        deadline.min(tokio::time::Instant::now() + Duration::from_secs(1)),
+                    )
+                    .await;
+                }
+            }
+        };
+        // A deleted or replaced Pod leaves its bootstrap to the reaper.
+        let Some(node) = pod
+            .filter(|pod| pod.metadata.uid.as_deref() == Some(workload_pod_uid.as_str()))
+            .and_then(|pod| pod.spec?.node_name)
+        else {
+            return;
+        };
+        let _guard = self
+            .lifecycle_gates
+            .gate_for(&generation.sandbox_id)
+            .lock_owned()
+            .await;
+        // A stop, delete, reaper, or newer attempt may have run while the
+        // Pod waited for a node, and the reaper rolls back a stale bootstrap.
+        let read_awaiting = || async {
+            tokio::time::timeout(KUBE_API_TIMEOUT, sandbox_api.api.get_opt(&cr_name))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .filter(|object| {
+                    sandbox_runtime_awaits_launch(object, &cr_uid, &workload_pod_uid)
+                        && !sandbox_runtime_bootstrap_is_stale(
+                            object,
+                            SystemTime::now(),
+                            bootstrap_grace,
+                        )
+                })
+        };
+        if read_awaiting().await.is_none() {
+            return;
+        }
+        let launch = Box::pin(self.launch_sandbox_runtime_generation(generation, Some(node))).await;
+        if let Err(error) = launch {
+            warn!(sandbox = cr_name, %error, "sandbox-runtime launch on the scheduled node failed; rolling back");
+            self.remove_shared_instance(&placement);
+            if let Some(object) = read_awaiting().await {
+                self.roll_back_sandbox_runtime_bootstrap(&sandbox_api, &object)
+                    .await;
+            }
+        }
+    }
+
+    /// Install the parts of a generation that depend on its node: the
+    /// supervisor launch and the workload's release. `node_member` is the
+    /// scheduled node in the node topology.
+    async fn launch_sandbox_runtime_generation(
+        &self,
+        generation: PreparedGeneration,
+        node_member: Option<String>,
+    ) -> Result<(), KubernetesDriverError> {
+        let PreparedGeneration {
+            namespace,
+            cr_name,
+            sandbox_api,
+            sandbox_id,
+            cr_uid,
+            names,
+            launch_authentication,
+            staged,
+            runtime_descriptor,
+            proxy_ca,
+            target,
+            admission_object,
+            workload_pod_uid,
+            workload_pod_name,
+        } = generation;
+        let (namespace, cr_name, sandbox_id, cr_uid, names) = (
+            namespace.as_str(),
+            cr_name.as_str(),
+            sandbox_id.as_str(),
+            cr_uid.as_str(),
+            &names,
+        );
+        let launch_authentication = &launch_authentication;
+        let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
+        if let Some(member) = &node_member {
+            patch_dynamic_object_with_resource_version_retry(
+                &sandbox_api.api,
+                cr_name,
+                |version| {
+                    serde_json::json!({
+                        "metadata": {
+                            "resourceVersion": version,
+                            "annotations": {ANNOTATION_SUPERVISOR_MEMBER: member},
+                        }
+                    })
+                },
+            )
+            .await?;
+        }
+
+        let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
+        let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
         match &target {
             GenerationLaunchTarget::Dedicated { pod_uid, .. } => {
-                let descriptor = provisioned
-                    .runtime_descriptor
+                let descriptor = runtime_descriptor
                     .backend_descriptor()
                     .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
                 let supervisor_owner = runtime_pod_owner(&names.supervisor_pod, pod_uid);
@@ -4206,18 +4381,11 @@ impl KubernetesComputeDriver {
                 .map_err(KubernetesDriverError::from_kube)?;
             }
             GenerationLaunchTarget::Shared { shared, route, .. } => {
-                self.create_generation_image_pull_secrets(
-                    namespace,
-                    names,
-                    sandbox_id,
-                    vec![workload_owner],
-                )
-                .await?;
                 let registration = shared_instance_registration(
                     &admission_object,
                     route,
                     sandbox_id,
-                    provisioned.runtime_descriptor,
+                    runtime_descriptor,
                     launch_authentication,
                     proxy_ca,
                 )?;
@@ -4240,7 +4408,7 @@ impl KubernetesComputeDriver {
                                         names,
                                         sandbox_id,
                                         launch_material,
-                                        instance_owner,
+                                        workload_owner,
                                     ),
                                 )
                                 .await
@@ -4266,12 +4434,7 @@ impl KubernetesComputeDriver {
                     })?;
             }
         }
-        if node_member.is_some() {
-            secrets
-                .create(&PostParams::default(), &sandbox_secret)
-                .await
-                .map_err(KubernetesDriverError::from_kube)?;
-        } else {
+        if node_member.is_none() {
             remove_scheduling_gates(&pods, &workload_pod_name).await?;
         }
         patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
@@ -5841,6 +6004,16 @@ impl KubernetesComputeDriver {
         ) {
             return;
         }
+        self.roll_back_sandbox_runtime_bootstrap(lookup_api, object)
+            .await;
+    }
+
+    /// Delete a failed create, or suspend a failed restart.
+    async fn roll_back_sandbox_runtime_bootstrap(
+        &self,
+        lookup_api: &AgentSandboxApi,
+        object: &DynamicObject,
+    ) {
         if sandbox_runtime_bootstrap_operation(object) != Some("create") {
             warn!(
                 sandbox = object.metadata.name.as_deref().unwrap_or("<unknown>"),
@@ -7766,9 +7939,6 @@ const SANDBOX_POD_UID_PATH: &str = "/.openshell/pod-identity/uid";
 const SANDBOX_PROXY_CA_VOLUME_NAME: &str = "openshell-run";
 const SANDBOX_PROXY_CA_MOUNT_PATH: &str = "/run";
 const SANDBOX_BOOTSTRAP_SCHEDULING_GATE: &str = "openshell.ai/bootstrap";
-/// Longest wait for the scheduler to bind a node-topology workload Pod.
-const NODE_SCHEDULING_TIMEOUT: Duration = Duration::from_mins(1);
-const NODE_SCHEDULING_POLL: Duration = Duration::from_millis(500);
 
 async fn remove_scheduling_gates(pods: &Api<Pod>, name: &str) -> Result<(), KubernetesDriverError> {
     pods.patch(
@@ -7781,45 +7951,35 @@ async fn remove_scheduling_gates(pods: &Api<Pod>, name: &str) -> Result<(), Kube
     .map_err(KubernetesDriverError::from_kube)
 }
 
-/// The node the scheduler bound workload Pod `name` (UID `uid`) to. Fails
-/// when it isn't bound within `timeout` or the Pod is gone or replaced.
-async fn wait_for_workload_node(
-    pods: &Api<Pod>,
-    name: &str,
-    uid: &str,
-    timeout: Duration,
-) -> Result<String, KubernetesDriverError> {
-    let wait = async {
-        loop {
-            let pod = tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(name))
-                .await
-                .map_err(|_| {
-                    KubernetesDriverError::Message("timed out reading the workload Pod".to_string())
-                })?
-                .map_err(KubernetesDriverError::from_kube)?
-                .filter(|pod| pod.metadata.uid.as_deref() == Some(uid))
-                .ok_or_else(|| {
-                    KubernetesDriverError::Precondition(
-                        "the workload Pod was deleted or replaced before it was scheduled"
-                            .to_string(),
-                    )
-                })?;
-            if let Some(node) = pod
+/// Whether workload Pod `uid` is bound to a node, or was deleted or replaced,
+/// which the launch then reports.
+fn workload_pod_scheduled_or_replaced(pod: Option<&Pod>, uid: &str) -> bool {
+    pod.is_none_or(|pod| {
+        pod.metadata.uid.as_deref() != Some(uid)
+            || pod
                 .spec
-                .and_then(|spec| spec.node_name)
-                .filter(|node| !node.is_empty())
-            {
-                return Ok(node);
-            }
-            tokio::time::sleep(NODE_SCHEDULING_POLL).await;
-        }
-    };
-    tokio::time::timeout(timeout, wait).await.map_err(|_| {
-        KubernetesDriverError::Precondition(format!(
-            "the workload Pod was not scheduled within {} s; no node may have room for it",
-            timeout.as_secs()
-        ))
-    })?
+                .as_ref()
+                .and_then(|spec| spec.node_name.as_deref())
+                .is_some_and(|node| !node.is_empty())
+    })
+}
+
+/// Whether `object` is still the bootstrap attempt that prepared workload Pod
+/// `workload_pod_uid`, waiting for its node-dependent launch.
+fn sandbox_runtime_awaits_launch(
+    object: &DynamicObject,
+    cr_uid: &str,
+    workload_pod_uid: &str,
+) -> bool {
+    object.metadata.uid.as_deref() == Some(cr_uid)
+        && sandbox_runtime_bootstrap_phase(object) == Some(SandboxRuntimeBootstrapPhase::Preparing)
+        && object
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID))
+            .map(String::as_str)
+            == Some(workload_pod_uid)
 }
 
 fn sandbox_bootstrap_secret_name(spec: &serde_json::Value) -> Option<&str> {
@@ -10084,71 +10244,343 @@ mod tests {
         )
     }
 
-    type QueuedResponses = Arc<std::sync::Mutex<VecDeque<http::Response<kube::client::Body>>>>;
+    const SCHEDULED_SANDBOX_PATH: &str =
+        "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes/sandbox-cr";
+    const WORKLOAD_PODS_PATH: &str = "/api/v1/namespaces/openshell/pods";
 
-    fn pod_api_answering(
-        responses: Vec<http::Response<kube::client::Body>>,
-    ) -> (Api<Pod>, QueuedResponses) {
-        let responses = Arc::new(std::sync::Mutex::new(VecDeque::from(responses)));
-        let remaining = responses.clone();
-        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-            let responses = remaining.clone();
-            async move {
-                assert_eq!(request.method(), http::Method::GET);
-                assert_eq!(
-                    request.uri().path(),
-                    "/api/v1/namespaces/openshell/pods/workload"
-                );
-                let response = responses
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .expect("unexpected Kubernetes API request");
-                Ok::<_, std::convert::Infallible>(response)
-            }
-        });
-        let client = Client::new(service, "openshell");
-        (Api::namespaced(client, "openshell"), responses)
+    fn scheduled_sandbox(phase: SandboxRuntimeBootstrapPhase, started_at_ms: i64) -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": "sandbox-cr",
+                "namespace": "openshell",
+                "uid": "cr-uid",
+                "resourceVersion": "7",
+                "annotations": {
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE: phase.as_str(),
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION: "create",
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT: started_at_ms.to_string(),
+                    ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: "pod-uid",
+                    LABEL_SANDBOX_NAME: "sandbox-name",
+                    ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC:
+                        openshell_core::sandbox_env::MainProcessConfig::encode_driver_spec(None)
+                            .unwrap(),
+                },
+            },
+        }))
+        .unwrap()
     }
 
-    fn workload_pod_json(uid: &str, node: Option<&str>) -> http::Response<kube::client::Body> {
+    fn scheduled_sandbox_json(
+        phase: SandboxRuntimeBootstrapPhase,
+        started_at_ms: i64,
+    ) -> http::Response<kube::client::Body> {
+        kube_test_response(
+            http::StatusCode::OK,
+            serde_json::to_value(scheduled_sandbox(phase, started_at_ms)).unwrap(),
+        )
+    }
+
+    fn bound_workload_pods_json() -> http::Response<kube::client::Body> {
         kube_test_response(
             http::StatusCode::OK,
             serde_json::json!({
                 "apiVersion": "v1",
-                "kind": "Pod",
-                "metadata": {"name": "workload", "namespace": "openshell", "uid": uid},
-                "spec": {"containers": [], "nodeName": node},
+                "kind": "PodList",
+                "metadata": {"resourceVersion": "1"},
+                "items": [{
+                    "metadata": {"name": "workload", "namespace": "openshell", "uid": "pod-uid"},
+                    "spec": {"containers": [], "nodeName": "node-a"},
+                }],
             }),
         )
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn node_topology_waits_for_the_scheduler_to_bind_the_workload() {
-        let (pods, remaining) = pod_api_answering(vec![
-            workload_pod_json("uid-1", None),
-            workload_pod_json("uid-1", Some("node-a")),
-        ]);
-        let node = wait_for_workload_node(&pods, "workload", "uid-1", NODE_SCHEDULING_TIMEOUT)
-            .await
-            .unwrap();
-        assert_eq!(node, "node-a");
-        assert!(remaining.lock().unwrap().is_empty());
+    /// A shared generation of `sandbox-cr`, prepared but not yet launched.
+    fn scheduled_generation(driver: &KubernetesComputeDriver) -> PreparedGeneration {
+        let route = openshell_sandbox_backend::runtime_routed::new_route_handle();
+        let session_id = openshell_core::SandboxSessionId::new();
+        let launch_authentication = openshell_core::jwt::SandboxLaunchAuthentication {
+            supervisor: openshell_core::jwt::SupervisorAuthBundle {
+                session_id,
+                runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
+                    "generation-1",
+                )
+                .unwrap(),
+                session_rotation: openshell_core::jwt::SessionRotation::new(1).unwrap(),
+                auth_epoch: openshell_core::jwt::CredentialEpoch::new(1).unwrap(),
+                gateway_token: openshell_core::jwt::SecretJwt::parse("gateway.token.value")
+                    .unwrap(),
+                gateway_expires_at: i64::MAX,
+                sandbox_token: openshell_core::jwt::SecretJwt::parse("sandbox.token.value")
+                    .unwrap(),
+                sandbox_expires_at: i64::MAX,
+                ssh_host_private_key: None,
+                traces_otlp_headers: None,
+                ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
+            },
+            gateway_id: "gateway-a".to_string(),
+            verification_keys: vec![openshell_core::jwt::SessionVerificationKey {
+                key_id: "key-1".to_string(),
+                public_key_pem: b"public-key".to_vec(),
+            }],
+        };
+        let target = SharedSupervisorTarget {
+            namespace: "openshell".to_string(),
+            authority: "openshell-supervisor.openshell.svc:5500".to_string(),
+            address: "10.43.0.9:5500".parse().unwrap(),
+            selector: BTreeMap::new(),
+        };
+        let tls = generate_sandbox_tls_material(session_id).unwrap();
+        let provisioned = KubernetesSandboxRuntimeBoundarySpec {
+            boundary_id: "sandbox-id".to_string(),
+            generation: "generation-1".to_string(),
+            session_id,
+            session_rotation: launch_authentication.supervisor.session_rotation,
+            auth_epoch: launch_authentication.supervisor.auth_epoch,
+            gateway_id: launch_authentication.gateway_id.clone(),
+            verification_keys: gateway_verification_keys(&launch_authentication.verification_keys)
+                .unwrap(),
+            namespace_uid: "namespace-uid".to_string(),
+            sandbox_resource_uid: "cr-uid".to_string(),
+            workload_pod_uid: "pod-uid".to_string(),
+            workload_pod_uid_path: PathBuf::from(SANDBOX_POD_UID_PATH),
+            supervisor: KubernetesSupervisorClaim::SandboxInstance(route.clone()),
+            egress_policy_uid: "fence-uid".to_string(),
+            egress_policy_resource_version: "1".to_string(),
+            control_path: KubernetesControlPath::RuntimeInitiatedShared {
+                control_authority: target.authority.clone(),
+                supervisor_address: target.address,
+                supervisor_namespace: target.namespace.clone(),
+                route: route.clone(),
+                control_policy_uid: "control-uid".to_string(),
+                control_policy_resource_version: "1".to_string(),
+            },
+            sandbox_tls: SandboxTlsServerConfig {
+                certificate_chain_path: PathBuf::from(BOUNDARY_CERTIFICATE_PATH),
+                private_key_path: PathBuf::from(BOUNDARY_PRIVATE_KEY_PATH),
+            },
+            supervisor_tls: SandboxTlsClientConfig {
+                server_name: tls.server_name,
+                trust_anchor_pem: tls.trust_anchor_pem,
+            },
+            host_gateway_ip: None,
+            workload_identity: ResolvedWorkloadIdentity::new(
+                1000,
+                1000,
+                Vec::new(),
+                "kubernetes-config".to_string(),
+                "sandbox:cr-uid".to_string(),
+            )
+            .unwrap(),
+            child_env: std::collections::HashMap::new(),
+        }
+        .provision()
+        .unwrap();
+        let shared = SharedSupervisor::new(
+            crate::config::SharedSupervisorConfig {
+                service_name: "openshell-supervisor".to_string(),
+                service_namespace: "openshell".to_string(),
+                runtime_port: 5500,
+                token_secret_name: "openshell-supervisor-token".to_string(),
+                service_account_name: "openshell-supervisor".to_string(),
+                require_identity_token: true,
+            },
+            SharedSupervision::new(),
+        );
+        PreparedGeneration {
+            namespace: "openshell".to_string(),
+            cr_name: "sandbox-cr".to_string(),
+            sandbox_api: KubernetesComputeDriver::agent_sandbox_api(
+                driver.client.clone(),
+                "v1beta1",
+                "openshell",
+            ),
+            sandbox_id: "sandbox-id".to_string(),
+            cr_uid: "cr-uid".to_string(),
+            names: SandboxRuntimeNames::new("sandbox-id"),
+            launch_authentication,
+            staged: StagedBootstrapMaterial {
+                upstream_proxy_ca_bundle: None,
+                client_tls: None,
+            },
+            runtime_descriptor: provisioned.runtime_descriptor,
+            proxy_ca: generate_proxy_ca_material().unwrap(),
+            target: GenerationLaunchTarget::Shared {
+                shared,
+                route,
+                target,
+                control_policy: VerifiedControlPolicy {
+                    uid: "control-uid".to_string(),
+                    resource_version: "1".to_string(),
+                    generation: 1,
+                },
+            },
+            admission_object: scheduled_sandbox(
+                SandboxRuntimeBootstrapPhase::Preparing,
+                openshell_core::time::now_ms(),
+            ),
+            workload_pod_uid: "pod-uid".to_string(),
+            workload_pod_name: "workload".to_string(),
+        }
+    }
 
-        // A replaced Pod is not the one this launch validated.
-        let (pods, _) = pod_api_answering(vec![workload_pod_json("uid-2", Some("node-a"))]);
-        let error = wait_for_workload_node(&pods, "workload", "uid-1", NODE_SCHEDULING_TIMEOUT)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("replaced"), "{error}");
+    #[tokio::test]
+    async fn scheduled_launch_the_pool_cannot_place_is_rolled_back() {
+        let awaiting = || {
+            scheduled_sandbox_json(
+                SandboxRuntimeBootstrapPhase::Preparing,
+                openshell_core::time::now_ms(),
+            )
+        };
+        let (driver, steps, bodies) = scripted_driver(
+            managed_config(&[]),
+            vec![
+                (
+                    http::Method::GET,
+                    WORKLOAD_PODS_PATH,
+                    bound_workload_pods_json(),
+                ),
+                (http::Method::GET, SCHEDULED_SANDBOX_PATH, awaiting()),
+                (http::Method::GET, SCHEDULED_SANDBOX_PATH, awaiting()),
+                (http::Method::PATCH, SCHEDULED_SANDBOX_PATH, awaiting()),
+                (
+                    http::Method::POST,
+                    "/api/v1/namespaces/openshell/secrets",
+                    kube_test_response(
+                        http::StatusCode::CREATED,
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Secret",
+                            "metadata": {"name": "instance", "namespace": "openshell"},
+                        }),
+                    ),
+                ),
+                (http::Method::GET, SCHEDULED_SANDBOX_PATH, awaiting()),
+                (
+                    http::Method::DELETE,
+                    SCHEDULED_SANDBOX_PATH,
+                    kube_test_response(http::StatusCode::OK, serde_json::json!({})),
+                ),
+            ],
+        );
+        let generation = scheduled_generation(&driver);
+        let GenerationLaunchTarget::Shared { route, .. } = &generation.target else {
+            unreachable!();
+        };
+        let placement = SupervisorPlacement::Shared {
+            route: route.clone(),
+        };
+        Box::pin(
+            driver
+                .clone()
+                .launch_on_scheduled_node(generation, placement),
+        )
+        .await;
+        assert!(steps.lock().unwrap().is_empty());
+        let bodies = bodies.lock().unwrap();
+        let delete = bodies.last().unwrap();
+        assert_eq!(delete["preconditions"]["uid"], "cr-uid");
+        assert_eq!(delete["preconditions"]["resourceVersion"], "7");
+    }
 
-        // An unschedulable Pod fails the launch once the wait runs out.
-        let (pods, _) =
-            pod_api_answering((0..8).map(|_| workload_pod_json("uid-1", None)).collect());
-        let error = wait_for_workload_node(&pods, "workload", "uid-1", Duration::from_secs(2))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("not scheduled"), "{error}");
+    #[tokio::test]
+    async fn scheduled_launch_skips_a_sandbox_that_moved_on_or_went_stale() {
+        let now = openshell_core::time::now_ms();
+        for sandbox in [
+            scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Suspending, now),
+            scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Preparing, 0),
+        ] {
+            let (driver, steps, bodies) = scripted_driver(
+                managed_config(&[]),
+                vec![
+                    (
+                        http::Method::GET,
+                        WORKLOAD_PODS_PATH,
+                        bound_workload_pods_json(),
+                    ),
+                    (http::Method::GET, SCHEDULED_SANDBOX_PATH, sandbox),
+                ],
+            );
+            let generation = scheduled_generation(&driver);
+            Box::pin(
+                driver
+                    .clone()
+                    .launch_on_scheduled_node(generation, SupervisorPlacement::Dedicated),
+            )
+            .await;
+            assert!(steps.lock().unwrap().is_empty());
+            assert!(bodies.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn scheduled_launch_runs_only_for_the_attempt_that_prepared_it() {
+        let sandbox = |uid: &str, phase: &str, workload_uid: &str| {
+            serde_json::from_value::<DynamicObject>(serde_json::json!({
+                "apiVersion": "agents.x-k8s.io/v1beta1",
+                "kind": "Sandbox",
+                "metadata": {
+                    "name": "sandbox-cr",
+                    "namespace": "openshell",
+                    "uid": uid,
+                    "annotations": {
+                        ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE: phase,
+                        ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: workload_uid,
+                    },
+                },
+            }))
+            .unwrap()
+        };
+        let preparing = SandboxRuntimeBootstrapPhase::Preparing.as_str();
+        assert!(sandbox_runtime_awaits_launch(
+            &sandbox("cr-1", preparing, "pod-1"),
+            "cr-1",
+            "pod-1"
+        ));
+        // Stopped or suspended while it waited.
+        assert!(!sandbox_runtime_awaits_launch(
+            &sandbox(
+                "cr-1",
+                SandboxRuntimeBootstrapPhase::Suspending.as_str(),
+                "pod-1"
+            ),
+            "cr-1",
+            "pod-1"
+        ));
+        // A retried or newer attempt prepared another workload Pod.
+        assert!(!sandbox_runtime_awaits_launch(
+            &sandbox("cr-1", preparing, "pod-2"),
+            "cr-1",
+            "pod-1"
+        ));
+        // Already launched, or a stop is releasing it.
+        for phase in [
+            SandboxRuntimeBootstrapPhase::Released,
+            SandboxRuntimeBootstrapPhase::Releasing,
+        ] {
+            assert!(!sandbox_runtime_awaits_launch(
+                &sandbox("cr-1", phase.as_str(), "pod-1"),
+                "cr-1",
+                "pod-1"
+            ));
+        }
+        // The bootstrap completed and its annotations were cleared.
+        let mut completed = sandbox("cr-1", preparing, "pod-1");
+        completed.metadata.annotations = None;
+        assert!(!sandbox_runtime_awaits_launch(&completed, "cr-1", "pod-1"));
+        // Deleted and recreated under the same name.
+        assert!(!sandbox_runtime_awaits_launch(
+            &sandbox("cr-2", preparing, "pod-1"),
+            "cr-1",
+            "pod-1"
+        ));
     }
 
     fn network_trust_bundle(gateway_id: &str, digest: &str) -> NetworkSupervisorTrustBundle {
