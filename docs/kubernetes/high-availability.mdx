@@ -768,24 +768,17 @@ gatewayConfig:
 ```
 
 Each supervisor's Pod-bound token also proves its node: the gateway accepts a
-supervisor only for the node that the token's Pod runs on. Your cluster must
-meet these conditions:
+supervisor only for the node that the token's Pod runs on. The ServiceAccount
+restriction above still applies: anyone who can create its Pods or tokens can
+claim any node. We recommend running the API server with the `Node` authorizer
+and the `NodeRestriction` admission plugin, so a compromised node's kubelet
+cannot obtain tokens for another node's supervisor.
 
-- The ServiceAccount restriction above holds. Anyone who can create its Pods
-  or tokens can claim any node.
-- Only principals that can already create Pods in the sandbox namespace can
-  create Secrets there. A node-topology workload Pod is scheduled before its
-  bootstrap Secret exists, so a Secret created first under that name is
-  mounted until the gateway's own create fails and rolls back the sandbox.
-
-We recommend running the API server with the `Node` authorizer and the
-`NodeRestriction` admission plugin, so a compromised node's kubelet cannot
-obtain tokens for another node's supervisor.
-
-Sandbox creation waits up to 60 seconds for the scheduler to place the
-workload, and fails if that node has no attached supervisor. If sandbox
-templates tolerate node taints, set the same tolerations in
-`supervisor.tolerations`; if they select a node pool, cover it with
+If the scheduler places a workload on a node without an attached supervisor,
+or no node accepts it within `runtime_bootstrap_grace_seconds`, the gateway
+deletes the new sandbox or stops the restarted one. A supervisor must run on
+every node that can host a sandbox. If sandbox templates tolerate node taints,
+set the same tolerations in `supervisor.tolerations`; if they select a node pool, cover it with
 `supervisor.nodeSelector`. GPU nodes usually need:
 
 ```yaml
