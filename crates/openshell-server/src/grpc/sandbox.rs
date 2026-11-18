@@ -560,6 +560,24 @@ fn sandbox_create_telemetry_attrs(
     }
 }
 
+/// Give a sandbox with neither its own policy nor a global policy the
+/// restrictive default in native-network mode. The enforcer programs the
+/// network before the runtime can reach its supervisor, so the supervisor
+/// can't supply a baseline, and the gateway can't read one from the image.
+async fn materialize_initial_policy(
+    state: &ServerState,
+    spec: &mut SandboxSpec,
+) -> Result<(), Status> {
+    if state.compute.native_network().is_none()
+        || spec.policy.is_some()
+        || !super::policy::provider_policy_composition_enabled(state.store.as_ref()).await?
+    {
+        return Ok(());
+    }
+    spec.policy = Some(openshell_policy::restrictive_default_policy());
+    Ok(())
+}
+
 async fn handle_create_sandbox_inner(
     state: &Arc<ServerState>,
     request: Request<CreateSandboxRequest>,
@@ -685,6 +703,7 @@ async fn handle_create_sandbox_inner(
         template.image = state.compute.default_image().to_string();
     }
 
+    materialize_initial_policy(state, &mut spec).await?;
     if let Some(ref mut policy) = spec.policy {
         super::policy::clear_provider_credentialed_markers(policy);
         validate_no_reserved_provider_policy_keys(policy)?;
@@ -4489,8 +4508,8 @@ mod tests {
         assert!(exec_loop_result(None, true).is_err());
     }
     use crate::grpc::test_support::{
-        authed_request, test_server_state, test_server_state_with_compute_driver,
-        test_server_state_with_driver,
+        authed_request, test_native_network_server_state, test_server_state,
+        test_server_state_with_compute_driver, test_server_state_with_driver,
     };
     use openshell_core::proto::datamodel::v1::ObjectMeta;
     use openshell_core::proto::{
@@ -5643,6 +5662,49 @@ mod tests {
         sandbox.set_phase(SandboxPhase::Ready as i32);
         sandbox.set_current_policy_version(7);
         sandbox
+    }
+
+    #[tokio::test]
+    async fn native_network_mode_materializes_the_default_policy() {
+        let with_policy = test_sandbox("work", Vec::new()).spec.unwrap();
+        let mut without_policy = with_policy.clone();
+        without_policy.policy = None;
+
+        let stock = test_server_state().await;
+        let mut spec = without_policy.clone();
+        materialize_initial_policy(&stock, &mut spec).await.unwrap();
+        assert!(spec.policy.is_none());
+
+        let native = test_native_network_server_state().await;
+        let mut spec = without_policy.clone();
+        materialize_initial_policy(&native, &mut spec)
+            .await
+            .unwrap();
+        assert_eq!(
+            spec.policy,
+            Some(openshell_policy::restrictive_default_policy())
+        );
+        let mut spec = with_policy.clone();
+        materialize_initial_policy(&native, &mut spec)
+            .await
+            .unwrap();
+        assert_eq!(spec.policy, with_policy.policy);
+
+        super::super::policy::handle_update_config(
+            &native,
+            authed_request(openshell_core::proto::UpdateConfigRequest {
+                global: true,
+                policy: Some(openshell_policy::restrictive_default_policy()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut spec = without_policy;
+        materialize_initial_policy(&native, &mut spec)
+            .await
+            .unwrap();
+        assert!(spec.policy.is_none());
     }
 
     fn test_workload_template(name: &str) -> SandboxWorkloadTemplate {
