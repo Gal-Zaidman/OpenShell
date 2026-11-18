@@ -485,15 +485,16 @@ The driver binds pool members to nodes (`bind_members_to_nodes`): the gateway
 accepts a supervisor only when the Pod its identity token resolves to is
 scheduled on the node it claims as its pool member ID.
 
-- **Placement.** The driver removes the scheduling gate before it assigns the
-  instance and waits up to 60 seconds for the scheduler to bind the workload
-  Pod to a node. A Pod that is deleted or replaced while it waits fails the
-  launch. The node name is the pinned member: it travels in the placement
-  request, the gateway's assignment record, and the
-  `openshell.ai/sandbox-runtime-node` annotation on the Sandbox resource,
-  whose topology annotation reads `node`. The workload cannot start before its bootstrap Secret exists, so
-  the driver creates the Secret last, and the kubelet reports a `FailedMount`
-  Warning for it until then.
+- **Placement.** The driver removes the scheduling gate and returns from
+  create or restart before it assigns the instance. The bootstrap task watches
+  the workload Pod and launches on the node in its `spec.nodeName`. A Pod that
+  is deleted or replaced, or a node supervisor that refuses the instance, rolls
+  the bootstrap back. So does a Pod that isn't scheduled within
+  `runtime_bootstrap_grace_seconds`.
+  The Sandbox's `openshell.ai/sandbox-runtime-node` annotation records the
+  pinned node, and its topology annotation reads `node`. The bootstrap Secret
+  exists before the gate is removed; until the launch places the route, the supervisor refuses the runtime's dials and the
+  workload does not start.
 - **Recovery and takeover.** Recovery reads the node annotation and skips a
   node-topology generation that lacks one. Placement, takeover, and recovery
   of a pinned instance only consider its own member, so a lost node
