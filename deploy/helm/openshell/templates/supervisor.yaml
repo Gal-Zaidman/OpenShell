@@ -27,7 +27,7 @@
 # generation placed on it. The process dials the gateway over TLS with the
 # supervisor token the gateway mints for it and receives its assignments from
 # it; nothing but sandbox runtimes and kubelet probes connect to it. The Pod
-# holds no Kubernetes identity of its own: each instance acts only with the
+# holds no Kubernetes API identity of its own: each instance acts only with the
 # credentials the gateway issued for its generation.
 apiVersion: apps/v1
 kind: Deployment
@@ -61,6 +61,10 @@ spec:
       labels:
         {{- include "openshell.supervisorSelectorLabels" . | nindent 8 }}
     spec:
+      # The ServiceAccount has no RBAC bindings. Its projected token, bound to
+      # this Pod, proves to the gateway that the supervisor token's holder is
+      # this Pod.
+      serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       # A stopping member announces that it is leaving, and the gateway moves
@@ -92,6 +96,8 @@ spec:
             - {{ printf "%s:5501" $listenHost | quote }}
             - --token-file
             - /etc/openshell/supervisor-token/token
+            - --identity-token-file
+            - /var/run/secrets/openshell-supervisor/token
             - --runtime-listen
             - {{ printf "%s:%v" $listenHost (get $shared "runtime_port") | quote }}
             - --session-root
@@ -186,6 +192,9 @@ spec:
             - name: supervisor-token
               mountPath: /etc/openshell/supervisor-token
               readOnly: true
+            - name: identity
+              mountPath: /var/run/secrets/openshell-supervisor
+              readOnly: true
             {{- if $gatewayTls }}
             - name: gateway-ca
               mountPath: /var/run/secrets/openshell-tls
@@ -204,6 +213,13 @@ spec:
         - name: supervisor-token
           secret:
             secretName: {{ $name }}-token
+        - name: identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: openshell-supervisor
+                  expirationSeconds: 600
+                  path: token
         {{- if $gatewayTls }}
         - name: gateway-ca
           secret:

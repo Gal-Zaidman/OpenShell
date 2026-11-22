@@ -117,6 +117,16 @@ struct Args {
     #[arg(long, required_if_eq("mode", "shared"))]
     token_file: Option<PathBuf>,
 
+    /// File holding this Pod's projected `ServiceAccount` token, audience
+    /// `openshell-supervisor`, sent beside the supervisor token. Re-read on
+    /// every connection attempt.
+    #[arg(
+        long,
+        env = "OPENSHELL_SUPERVISOR_IDENTITY_TOKEN_FILE",
+        required_if_eq("mode", "shared")
+    )]
+    identity_token_file: Option<PathBuf>,
+
     /// Listener for routed runtime-initiated Sandbox Protocol connections.
     #[arg(long, required_if_eq("mode", "shared"))]
     runtime_listen: Option<std::net::SocketAddr>,
@@ -554,6 +564,7 @@ fn main() -> Result<()> {
     if args.gateway_endpoint.is_some()
         || args.address.is_some()
         || args.token_file.is_some()
+        || args.identity_token_file.is_some()
         || (args.runtime_listen.is_some() && args.warm_prepared_file.is_none())
         || args.session_root.is_some()
     {

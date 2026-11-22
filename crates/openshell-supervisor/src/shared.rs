@@ -33,6 +33,9 @@ fn run_platform(args: crate::Args) -> Result<()> {
     let token_file = args
         .token_file
         .ok_or_else(|| miette::miette!("--token-file is required for --mode=shared"))?;
+    let identity_token_file = args
+        .identity_token_file
+        .ok_or_else(|| miette::miette!("--identity-token-file is required for --mode=shared"))?;
     let runtime_listen = args
         .runtime_listen
         .ok_or_else(|| miette::miette!("--runtime-listen is required for --mode=shared"))?;
@@ -124,6 +127,7 @@ from sandbox runtimes)",
             endpoint: gateway_endpoint.clone(),
             token_file,
             limits,
+            identity_token_file,
         };
         let host = openshell_supervisor::shared_host::SharedHost::start(
             openshell_supervisor::shared_host::SharedHostConfig {
