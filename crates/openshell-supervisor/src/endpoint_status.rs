@@ -15,7 +15,7 @@ use openshell_core::endpoint_status::{
 };
 use openshell_core::proto::SandboxPolicy;
 use tokio::time::timeout;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{PolicyGatewayClient, is_retryable_error};
 
@@ -33,6 +33,10 @@ pub async fn run_reporter<C: PolicyGatewayClient>(
 ) {
     const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
     const OBSERVATION_COALESCE_WINDOW: Duration = Duration::from_millis(250);
+    // A newly loaded policy is rejected until the gateway makes it current,
+    // which in native-network mode waits for the enforcer to accept it too.
+    // Retries shorter than this are expected and log at debug level.
+    const PERSISTENT_FAILURE_AFTER: Duration = Duration::from_mins(1);
 
     let mut tracker = commands.tracker();
     // Adopting the current value also acknowledges its watch notification.
@@ -155,6 +159,7 @@ pub async fn run_reporter<C: PolicyGatewayClient>(
         dirty = false;
 
         let mut attempt = 1_u32;
+        let mut failing_since = None;
         'retry: loop {
             let mut report = Box::pin(timeout(
                 REPORT_TIMEOUT,
@@ -207,18 +212,29 @@ pub async fn run_reporter<C: PolicyGatewayClient>(
                 }
             };
 
-            match result {
+            // The console format keeps only the message, so it carries the
+            // error and attempt as well as the structured fields.
+            let error = match result {
                 Ok(Ok(())) => continue 'outbox,
                 Ok(Err(error)) if !is_retryable_error(&error) => {
-                    warn!(%error, "Discarding terminal endpoint status snapshot");
+                    warn!(%error, "Discarding terminal endpoint status snapshot: {error}");
                     continue 'outbox;
                 }
-                Ok(Err(error)) => {
-                    warn!(%error, attempt, "Endpoint status report failed transiently; retaining immutable snapshot");
-                }
-                Err(error) => {
-                    warn!(%error, attempt, "Endpoint status report timed out; retaining immutable snapshot");
-                }
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => format!("no response within {}s ({error})", REPORT_TIMEOUT.as_secs()),
+            };
+            let failing_for = failing_since
+                .get_or_insert_with(tokio::time::Instant::now)
+                .elapsed();
+            if failing_for < PERSISTENT_FAILURE_AFTER {
+                debug!(%error, attempt, "Endpoint status report failed (attempt {attempt}): {error}; retrying");
+            } else {
+                warn!(
+                    %error,
+                    attempt,
+                    "Endpoint status report still failing after {}s (attempt {attempt}): {error}; retaining immutable snapshot",
+                    failing_for.as_secs()
+                );
             }
 
             let retry_at = tokio::time::Instant::now()
@@ -849,6 +865,127 @@ mod tests {
         assert_eq!(
             next.endpoints[0].result,
             EndpointResult::HttpResponseReceived
+        );
+        reporter.abort();
+    }
+
+    const PENDING_CONFIGURATION: &str =
+        "tool server endpoint status revisions do not match the current sandbox configuration";
+
+    #[derive(Clone)]
+    struct RejectingEndpointStatusGateway;
+
+    impl PolicyGatewayClient for RejectingEndpointStatusGateway {
+        async fn poll_settings(
+            &self,
+            _sandbox_id: &str,
+        ) -> Result<openshell_core::grpc_client::SettingsPollResult> {
+            Err(miette::miette!(
+                "endpoint-status test does not poll settings"
+            ))
+        }
+
+        async fn report_policy_status(
+            &self,
+            _sandbox_id: &str,
+            _version: u32,
+            _loaded: bool,
+            _error: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn report_endpoint_status(
+            &self,
+            _sandbox_id: &str,
+            _snapshot: &EndpointStatusSnapshot,
+        ) -> Result<()> {
+            Err(miette::miette!("{PENDING_CONFIGURATION}"))
+        }
+
+        fn workspace(&self) -> String {
+            String::new()
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A report waiting for the gateway to make its policy current must not
+    /// warn, and a persistent failure must name its cause in the shorthand
+    /// console output, which keeps only an event's message.
+    #[tokio::test(start_paused = true)]
+    async fn reporter_warns_only_on_persistent_failure_and_names_the_cause() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let captured = Captured::default();
+        // Keep two dispatchers alive so tracing consults registered subscribers
+        // when caching callsite interest. With only one, a parallel test thread
+        // without a default subscriber can cache `Interest::never` for our events.
+        let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _logging =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(
+                openshell_ocsf::OcsfShorthandLayer::new(captured.clone()).with_non_ocsf(true),
+            ));
+        let (sender, receiver) = endpoint_status_channel();
+        let (_session_tx, session_rx) =
+            tokio::sync::watch::channel(Some("session-test".to_string()));
+        let reporter = tokio::spawn(run_reporter(
+            RejectingEndpointStatusGateway,
+            "sandbox-test".to_string(),
+            receiver,
+            session_rx,
+        ));
+        sender
+            .reset(
+                EndpointConfigVersion {
+                    policy_hash: "policy-a".to_string(),
+                    provider_env_revision: 1,
+                },
+                vec![EndpointInventoryEntry {
+                    endpoint_id: "endpoint:public".to_string(),
+                    uses_provider_credentials: false,
+                }],
+            )
+            .await
+            .expect("reporter remains active");
+
+        // Attempts at 0, 1, 3, 7, 15 and 31 seconds.
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let early = captured.text();
+        assert!(
+            early.contains(&format!("(attempt 6): {PENDING_CONFIGURATION}")),
+            "retries log their cause: {early}"
+        );
+        assert!(
+            !early.contains("WARN"),
+            "early retries must not warn: {early}"
+        );
+
+        // The attempt at 63 seconds has been failing for over a minute.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let persistent = captured.text();
+        assert!(
+            persistent.lines().any(|line| line.contains("WARN")
+                && line.contains("still failing after 63s (attempt 7)")
+                && line.contains(PENDING_CONFIGURATION)),
+            "a persistent failure warns with its cause: {persistent}"
         );
         reporter.abort();
     }

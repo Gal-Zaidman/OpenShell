@@ -1022,6 +1022,18 @@ pub async fn sandbox_create(
     workspace: &str,
     tls: &TlsOptions,
 ) -> Result<i32> {
+    // The create flow holds several sandbox records; keep it off the
+    // caller's stack (clippy::large_futures).
+    Box::pin(create_sandbox(server, gateway_name, config, workspace, tls)).await
+}
+
+async fn create_sandbox(
+    server: &str,
+    gateway_name: &str,
+    config: SandboxCreateConfig<'_>,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<i32> {
     let SandboxCreateConfig {
         name,
         template,
@@ -2174,6 +2186,7 @@ where
 
     let config_result = client
         .get_sandbox_config(GetSandboxConfigRequest {
+            sandbox_id: String::new(),
             name: name.to_string(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 workspace.to_string(),
@@ -6016,6 +6029,7 @@ pub async fn sandbox_settings_get(
     let mut client = grpc_client(server, tls).await?;
     let response = client
         .get_sandbox_config(GetSandboxConfigRequest {
+            sandbox_id: String::new(),
             name: name.to_string(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 workspace.to_string(),
@@ -6373,13 +6387,10 @@ pub async fn sandbox_policy_set(
 
     // Poll for status until loaded, failed, or timeout.
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut supervisor_loaded = false;
     loop {
         if Instant::now() > deadline {
-            eprintln!(
-                "{} Timeout waiting for policy version {} to load",
-                "✗".red().bold(),
-                resp.version
-            );
+            print_policy_wait_timeout(resp.version, supervisor_loaded);
             std::process::exit(124);
         }
 
@@ -6428,7 +6439,7 @@ pub async fn sandbox_policy_set(
                     );
                     return Ok(());
                 }
-                _ => {} // still pending, keep polling
+                _ => supervisor_loaded = rev.loaded_time.is_some(),
             }
         }
     }
@@ -6473,6 +6484,7 @@ pub async fn sandbox_policy_update(
     let mut client = grpc_client(server, tls).await?;
     let current = client
         .get_sandbox_config(GetSandboxConfigRequest {
+            sandbox_id: String::new(),
             name: name.to_string(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 workspace.to_string(),
@@ -6551,13 +6563,10 @@ pub async fn sandbox_policy_update(
     }
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut supervisor_loaded = false;
     loop {
         if Instant::now() > deadline {
-            eprintln!(
-                "{} Timeout waiting for policy version {} to load",
-                "✗".red().bold(),
-                response.version
-            );
+            print_policy_wait_timeout(response.version, supervisor_loaded);
             std::process::exit(124);
         }
 
@@ -6606,10 +6615,26 @@ pub async fn sandbox_policy_update(
                     );
                     return Ok(());
                 }
-                _ => {}
+                _ => supervisor_loaded = rev.loaded_time.is_some(),
             }
         }
     }
+}
+
+/// A loaded time on a pending revision means the supervisor loaded it and
+/// the native-network enforcer has not accepted it yet.
+fn print_policy_wait_timeout(version: u32, supervisor_loaded: bool) {
+    let detail = if supervisor_loaded {
+        ": the supervisor loaded it; waiting for the network enforcer"
+    } else {
+        ""
+    };
+    eprintln!(
+        "{} Timeout waiting for policy version {} to load{}",
+        "✗".red().bold(),
+        version,
+        detail
+    );
 }
 
 pub async fn sandbox_policy_get(
@@ -6771,6 +6796,7 @@ where
 
     let config = client
         .get_sandbox_config(GetSandboxConfigRequest {
+            sandbox_id: String::new(),
             name: name.to_string(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 workspace.to_string(),

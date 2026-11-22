@@ -26,6 +26,7 @@ fn baseline_exhaustive_sandbox_status_literal_still_compiles() {
         next_restart_time: None,
         main_process_started_time: None,
         last_token_grant_failure: None,
+        enforcer_admission: None,
     };
     assert_eq!(status, SandboxStatus::default());
 }

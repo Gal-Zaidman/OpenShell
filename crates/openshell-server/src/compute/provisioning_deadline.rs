@@ -645,10 +645,21 @@ impl super::ComputeRuntime {
                             .expect("provisioning record exists"),
                     );
                     status.phase = SandboxPhase::Error.into();
+                    let enforcer_wait = status.conditions.iter().find(|condition| {
+                        condition.r#type == "ConfigurationReady"
+                            && matches!(
+                                condition.reason.as_str(),
+                                super::ENFORCER_PENDING | super::ENFORCER_REJECTED
+                            )
+                    });
                     let diagnostic = status
                         .configuration_admission
                         .as_ref()
-                        .map_or("", |admission| admission.error.as_str());
+                        .map(|admission| admission.error.as_str())
+                        .filter(|error| !error.is_empty())
+                        .or_else(|| enforcer_wait.map(|condition| condition.message.as_str()))
+                        .unwrap_or_default()
+                        .to_string();
                     let message = if preparation_expired {
                         "Image preparation or initial supervisor startup exceeded its absolute deadline".to_string()
                     } else if diagnostic.is_empty() {

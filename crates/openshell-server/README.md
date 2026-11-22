@@ -123,6 +123,48 @@ or two minutes after the withdrawal, after their owner was told to stop them.
 Pool members still authenticate with the one shared supervisor token, so a
 member identity is asserted by its hello rather than bound to its Pod.
 
+## Native-network enforcer
+
+In native-network mode a host enforcer applies each sandbox's network policy,
+and the gateway treats it as a second party to the sandbox's configuration.
+The enforcer selects a sandbox by `GetSandboxConfigRequest.sandbox_id`, which
+other callers must leave empty, and reads the configuration without the
+activation hold, with the sandbox's runtime generation as
+`configuration_instance_id`. It reports `ACCEPTED` or `REJECTED` for that
+generation through `ReportSandboxConfiguration`, under the sandbox's mutation
+guard, and the gateway stores the verdict as `SandboxStatus.enforcer_admission`.
+`ACCEPTED` must name the admitted policy version, hash, config revision, and
+provider environment revision, or the report is `ABORTED`. A rejection after an
+acceptance keeps the accepted tuple and records only the error.
+
+- **Activation hold.** Until the supervisor first accepts a configuration, its
+  snapshot is not admitted and sets `activation_pending` while the enforcer
+  has not accepted the current generation. The supervisor waits without
+  reporting. An enforcer rejection of the current policy hash and provider
+  environment revision replaces the wait with the enforcer's message, so the
+  supervisor reports the rejection. Readiness shows `EnforcerPending` while
+  the hold lasts. Snapshots carry the enforcer's accepted provider environment
+  revision as `enforcer_provider_env_revision`.
+- **Two-sided policy status.** A revision becomes the current policy version
+  once both the supervisor and the enforcer accept it. Policy
+  status shows a revision the supervisor loaded as `PENDING` until then. An
+  enforcer rejection of a newer revision marks it `failed` with a load error
+  prefixed `enforcer:`, which a later supervisor load does not clear. A later
+  enforcer acceptance of that revision returns it to `loaded` if the supervisor
+  loaded it, otherwise to `pending`. A rejection of a revision the enforcer
+  already accepted, or of a configuration that has since changed, changes no
+  revision; a rejection of the exact configuration the enforcer accepted is
+  ignored entirely, since it comes from a replica that lost the sandbox.
+- **Credentials.** The enforcer reads `GetSandboxProviderEnvironment` by
+  sandbox ID, and each static credential carries the placeholder the workload
+  receives (`workload_placeholder`, from `openshell_core::secrets`, which the
+  supervisor's resolver uses too). A polling supervisor installs a rotated
+  provider revision only once it equals `enforcer_provider_env_revision`, so
+  new processes never present placeholders the enforcer doesn't know.
+- **Middleware.** The enforcer runs the middleware chain, so snapshots carry
+  no `supervisor_middleware_services`, and policy validation and the
+  snapshot's registration check reject built-in `openshell/` middleware.
+
 ## Optional in-process sandbox updates
 
 `SharedComputeDriver` retains the generated baseline compute-driver trait, and

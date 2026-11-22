@@ -251,6 +251,13 @@ redeploy the gateway and then stop/start every affected sandbox.
 With `[openshell.drivers.kubernetes.external_enforcer]` configured, an external
 enforcer on the sandbox network enforces each new sandbox's network policy.
 
+The mode requires `config_delivery_mode = "poll"`; the gateway refuses to
+start otherwise.
+
+A sandbox runs only under the mode it was created in. After you add or remove
+`external_enforcer`, the gateway stops the sandboxes created under the other
+mode and refuses to restart them; delete and recreate them.
+
 The enforcer runs in its own namespace, `external_enforcer.namespace`, which
 must differ from the supervisor's. It authenticates to the gateway with an
 enforcer token. The gateway mints and renews it like the supervisor token and
@@ -269,6 +276,22 @@ namespace must already exist; the chart creates the
 gateway update it and read the enforcer's Pods. Without the chart, create the
 Secret and grant the gateway `get` and `patch` on it and `get` on Pods in that
 namespace.
+
+A new sandbox's agent starts only after the enforcer accepts its
+configuration. Until then the sandbox's `ConfigurationReady` condition reports
+`EnforcerPending`, or `EnforcerRejected` with the enforcer's message. Without an
+enforcer on the node, the sandbox fails when its provisioning deadline expires.
+A policy update takes effect once both the supervisor and the enforcer apply
+it; `openshell policy set --wait` waits for both and reports an enforcer
+rejection as a failed revision. After a credential
+rotation, new processes receive the rotated credentials once the enforcer
+accepts them. When the enforcer rejects an update of a running sandbox, the
+`DesiredConfigurationReady` condition reports `EnforcerRejected`.
+
+The enforcer runs the policy's middleware, not the supervisor. Register only
+middleware the enforcer serves under `[[openshell.supervisor.middleware]]`.
+The gateway rejects policies that use built-in `openshell/` middleware in this
+mode.
 
 ## Migrate to schema version 2
 

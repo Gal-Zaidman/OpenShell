@@ -496,16 +496,11 @@ impl SecretResolver {
                     .copied()
                     .unwrap_or_default(),
             };
-            let placeholder = stable_handles.get(&key).map_or_else(
-                || {
-                    let placeholder = placeholder_for_env_key_for_revision(&key, revision);
-                    if revision != 0 {
-                        generation_values.insert(placeholder.clone(), secret.clone());
-                    }
-                    placeholder
-                },
-                |handle| placeholder_for_env_key_for_stable_handle(&key, handle),
-            );
+            let handle = stable_handles.get(&key).map(String::as_str);
+            let placeholder = workload_placeholder(&key, revision, handle);
+            if handle.is_none() && revision != 0 {
+                generation_values.insert(placeholder.clone(), secret.clone());
+            }
             child_env.insert(key.clone(), placeholder.clone());
             current_values.insert(placeholder, secret.clone());
             current_values.insert(placeholder_for_env_key(&key), secret);
@@ -1235,8 +1230,20 @@ pub fn placeholder_for_env_key_for_revision(key: &str, revision: u64) -> String 
     }
 }
 
-pub(crate) fn placeholder_for_env_key_for_stable_handle(key: &str, handle: &str) -> String {
+pub fn placeholder_for_env_key_for_stable_handle(key: &str, handle: &str) -> String {
     format!("{PLACEHOLDER_PREFIX}s{handle}_{key}")
+}
+
+/// The placeholder a workload receives for static credential `key` at
+/// provider revision `revision`.
+///
+/// It takes the stable-handle form when the credential's binding carries a
+/// workload credential `handle`, otherwise the revisioned form.
+pub fn workload_placeholder(key: &str, revision: u64, handle: Option<&str>) -> String {
+    handle.map_or_else(
+        || placeholder_for_env_key_for_revision(key, revision),
+        |handle| placeholder_for_env_key_for_stable_handle(key, handle),
+    )
 }
 
 // ---------------------------------------------------------------------------

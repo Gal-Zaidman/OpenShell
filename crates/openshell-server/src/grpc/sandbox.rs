@@ -699,7 +699,7 @@ async fn handle_create_sandbox_inner(
 
     if let Some(ref policy) = spec.policy {
         validate_policy_safety(policy)?;
-        crate::middleware::validate_policy(state.middleware_registry.as_ref(), policy).await?;
+        crate::middleware::validate_policy_for_gateway(state, policy).await?;
     }
     super::policy::validate_candidate_sandbox_credential_policy(
         state,
@@ -740,6 +740,16 @@ async fn handle_create_sandbox_inner(
         .as_mut()
         .expect("status initialized")
         .configuration_activated = Some(false);
+    if state.compute.native_network().is_some() {
+        sandbox
+            .status
+            .as_mut()
+            .expect("status initialized")
+            .enforcer_admission = Some(openshell_core::proto::SandboxConfigurationAdmission {
+            state: openshell_core::proto::ConfigurationAdmissionState::Pending.into(),
+            ..Default::default()
+        });
+    }
     sandbox
         .status
         .as_mut()

@@ -95,11 +95,10 @@ pub struct HostIdentity {
 
 /// What a connected host may do, from the profile of the token that
 /// authenticated it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostRole {
     /// A shared supervisor: owns assigned instances and receives their launch
     /// material and takeover grants.
-    #[default]
     Supervisor,
     /// An external enforcer: receives the pool's desired set without launch
     /// material and acknowledges what it enforces.
@@ -1060,17 +1059,21 @@ impl SupervisorHostController {
                 "supervisor host hello names no instance",
             ));
         }
-        let Some(member) = &hello.member else {
-            return Err(Status::failed_precondition(MISSING_MEMBER));
-        };
         let enforcer = identity.role == HostRole::Enforcer;
+        let Some(member) = &hello.member else {
+            return Err(Status::failed_precondition(if enforcer {
+                MISSING_ENFORCER_MEMBER
+            } else {
+                MISSING_MEMBER
+            }));
+        };
         validate_enforcer(
             identity.role,
             hello.enforcer.as_ref(),
             lock(&self.inner.enforcer_nameservers).as_ref(),
         )?;
         if enforcer {
-            validate_member_id(&member.member_id).map_err(Status::invalid_argument)?;
+            validate_enforcer_member(member).map_err(Status::invalid_argument)?;
         } else {
             validate_member(member).map_err(Status::invalid_argument)?;
             if self.members_bound_to_nodes() {
@@ -1674,6 +1677,8 @@ fn validate_enforcer(
 const MISSING_MEMBER: &str = "the shared supervisor did not name its pool member; set \
 OPENSHELL_SUPERVISOR_POOL_MEMBER_ID to a stable member ID and \
 OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP to an IP reachable from sandbox runtimes";
+const MISSING_ENFORCER_MEMBER: &str = "the enforcer did not name its replica; send a pool member \
+with a stable, non-empty member ID per enforcer replica";
 
 /// Sends a host to another gateway replica.
 #[must_use]
@@ -1704,6 +1709,22 @@ fn validate_member_id(member_id: &str) -> Result<(), &'static str> {
             "the shared supervisor's pool member id is empty or invalid; set \
 OPENSHELL_SUPERVISOR_POOL_MEMBER_ID to a stable member ID",
         );
+    }
+    Ok(())
+}
+
+/// An enforcer names its replica and hosts no sandbox runtimes.
+fn validate_enforcer_member(member: &PoolMember) -> Result<(), &'static str> {
+    if member.member_id.is_empty() {
+        return Err(MISSING_ENFORCER_MEMBER);
+    }
+    if member.member_id.len() > 253 || member.member_id.chars().any(char::is_whitespace) {
+        return Err(
+            "the enforcer's replica name is invalid; use at most 253 characters and no whitespace",
+        );
+    }
+    if !member.runtime_address.is_empty() {
+        return Err("an enforcer hosts no sandbox runtimes; leave runtime_address empty");
     }
     Ok(())
 }

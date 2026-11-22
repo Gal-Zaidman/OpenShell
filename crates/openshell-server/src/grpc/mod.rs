@@ -1645,6 +1645,18 @@ pub mod test_support {
         test_server_state_with_driver("test").await
     }
 
+    /// Build a test state whose driver launches sandboxes in
+    /// native-network mode.
+    pub async fn test_native_network_server_state() -> Arc<ServerState> {
+        let mut state = test_server_state().await;
+        let shared = Arc::get_mut(&mut state).expect("test state is not shared yet");
+        shared.compute = shared
+            .compute
+            .clone()
+            .with_native_network(Some(vec!["192.168.100.1".parse().unwrap()]));
+        state
+    }
+
     /// Build a test state for a gateway with nothing imported.
     ///
     /// Its profile catalog is empty, which is the state a freshly installed

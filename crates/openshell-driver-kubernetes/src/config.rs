@@ -328,9 +328,9 @@ impl PodNetwork {
 /// Kubernetes refuses a Pod whose `dnsConfig` names more nameservers.
 const MAX_POD_NAMESERVERS: usize = 3;
 
-/// An external enforcer outside the Pod enforces network policy.
-/// Configuring it launches every new runtime in native-network mode: the
-/// runtime hands agent sockets to the kernel.
+/// An external enforcer outside the Pod enforces network policy and injects
+/// credentials. Configuring it launches every new runtime in native-network
+/// mode: the runtime hands agent sockets to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalEnforcerConfig {

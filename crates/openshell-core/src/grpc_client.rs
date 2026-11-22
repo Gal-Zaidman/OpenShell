@@ -1284,6 +1284,7 @@ async fn fetch_settings_snapshot_with_client(
             supported_capabilities,
             workspace_scope: workspace.map(crate::proto::workspace_selector),
             name: sandbox_name.to_string(),
+            sandbox_id: String::new(),
         })
         .await
         .map_err(grpc_status_error)?;
@@ -2062,6 +2063,11 @@ pub struct SettingsPollResult {
     pub service_routes: Vec<crate::proto::SandboxServiceRoute>,
     pub configuration_instance_id: String,
     pub configuration_admitted: bool,
+    /// The gateway holds this instance's first activation; neither activate
+    /// nor report a rejection.
+    pub activation_pending: bool,
+    /// Native-network mode: the provider revision the enforcer accepted.
+    pub enforcer_provider_env_revision: u64,
     pub configuration_error: String,
     pub policy: Option<ProtoSandboxPolicy>,
     pub version: u32,
@@ -2090,6 +2096,8 @@ fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> Settin
         service_routes: inner.service_routes,
         configuration_instance_id: inner.configuration_instance_id,
         configuration_admitted: inner.configuration_admitted,
+        activation_pending: inner.activation_pending,
+        enforcer_provider_env_revision: inner.enforcer_provider_env_revision,
         configuration_error: inner.configuration_error,
         policy: inner.policy,
         version: inner.version,
@@ -2131,6 +2139,8 @@ impl From<crate::proto::SandboxConfigSnapshot> for SettingsPollResult {
             policy_validation_failure_mode: snapshot.policy_validation_failure_mode,
             extension_authentication_enabled: snapshot.extension_authentication_enabled,
             configuration_admitted: snapshot.configuration_admitted,
+            activation_pending: snapshot.activation_pending,
+            enforcer_provider_env_revision: snapshot.enforcer_provider_env_revision,
             provider_attachment_epoch: snapshot.provider_attachment_epoch,
             configuration_instance_id: snapshot.configuration_instance_id,
             configuration_error: snapshot.configuration_error,
@@ -2308,6 +2318,7 @@ mod provider_snapshot_tests {
                     ..Default::default()
                 },
                 ProviderEnvironmentValue {
+                    workload_placeholder: String::new(),
                     name: "TOKEN".to_string(),
                     value: "redacted".to_string(),
                     classification: ProviderEnvironmentValueClassification::StaticCredential.into(),
@@ -2423,6 +2434,7 @@ impl CachedOpenShellClient {
                 supported_capabilities: self.supported_capabilities.clone(),
                 workspace_scope,
                 name: sandbox_name.to_string(),
+                sandbox_id: String::new(),
             })
             .await
             .into_diagnostic()?;

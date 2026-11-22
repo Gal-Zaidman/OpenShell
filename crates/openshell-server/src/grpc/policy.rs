@@ -13,6 +13,7 @@
 mod config_inputs;
 mod discovery_inputs;
 mod endpoint_status;
+mod enforcer;
 mod provisioning_clock;
 #[cfg(test)]
 mod token_grant_owners_tests;
@@ -2811,6 +2812,16 @@ pub(super) async fn handle_get_sandbox_config(
     state: &Arc<ServerState>,
     request: Request<GetSandboxConfigRequest>,
 ) -> Result<Response<GetSandboxConfigResponse>, Status> {
+    if enforcer::is_enforcer(&request) {
+        return enforcer::sandbox_config(state, request.get_ref())
+            .await
+            .map(Response::new);
+    }
+    if !request.get_ref().sandbox_id.is_empty() {
+        return Err(Status::invalid_argument(
+            "sandbox_id selects a sandbox only for the native-network enforcer; select it by name",
+        ));
+    }
     let principal = super::extract_principal(&request)?;
     let sandbox_name = request.get_ref().name.clone();
     let workspace = match (&principal, request.get_ref().workspace_scope.as_ref()) {
@@ -2937,6 +2948,17 @@ pub(super) async fn load_sandbox_config(
 ///
 /// This is a read-only projection shared by polling and stream delivery.
 pub async fn build_sandbox_config_snapshot(
+    state: &ServerState,
+    sandbox: &Sandbox,
+) -> Result<SandboxConfigSnapshot, Status> {
+    let mut snapshot = build_base_sandbox_config_snapshot(state, sandbox).await?;
+    enforcer::apply_enforcer_hold(state, &mut snapshot, sandbox);
+    Ok(snapshot)
+}
+
+/// The effective configuration without the native-network activation hold,
+/// as the enforcer judges it.
+async fn build_base_sandbox_config_snapshot(
     state: &ServerState,
     sandbox: &Sandbox,
 ) -> Result<SandboxConfigSnapshot, Status> {
@@ -3087,10 +3109,19 @@ async fn build_sandbox_config_snapshot_with_sources(
         policy_hash = deterministic_policy_hash(effective_policy);
     }
 
+    let native_network = state.compute.native_network().is_some();
     if let Some(policy) = policy.as_ref() {
         state
             .middleware_registry
             .ensure_policy_middlewares_registered(policy)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                if native_network {
+                    crate::middleware::reject_builtin_middleware(policy)
+                } else {
+                    Ok(())
+                }
+            })
             .map_err(|error| {
                 Status::failed_precondition(format!(
                     "effective policy middleware registration is invalid: {error}"
@@ -3099,8 +3130,13 @@ async fn build_sandbox_config_snapshot_with_sources(
     }
 
     let settings = merge_effective_settings(global_settings, &sandbox_settings)?;
-    let supervisor_middleware_services =
-        state.middleware_registry.required_services(policy.as_ref());
+    // The native-network enforcer runs the middleware chain, not the
+    // supervisor.
+    let supervisor_middleware_services = if native_network {
+        Vec::new()
+    } else {
+        state.middleware_registry.required_services(policy.as_ref())
+    };
     let mut config_revision = compute_config_revision_with_validation_mode(
         policy.as_ref(),
         &settings,
@@ -3174,6 +3210,8 @@ async fn build_sandbox_config_snapshot_with_sources(
             .as_ref()
             .map(|spec| spec.provider_attachment_epoch.clone())
             .unwrap_or_default(),
+        activation_pending: false,
+        enforcer_provider_env_revision: 0,
     })
 }
 
@@ -3197,6 +3235,8 @@ fn sandbox_config_response(snapshot: SandboxConfigSnapshot) -> GetSandboxConfigR
         configuration_admitted: snapshot.configuration_admitted,
         configuration_error: snapshot.configuration_error,
         configuration_instance_id: snapshot.configuration_instance_id,
+        activation_pending: snapshot.activation_pending,
+        enforcer_provider_env_revision: snapshot.enforcer_provider_env_revision,
     }
 }
 
@@ -3891,6 +3931,11 @@ pub(super) async fn handle_get_sandbox_provider_environment(
     state: &Arc<ServerState>,
     request: Request<GetSandboxProviderEnvironmentRequest>,
 ) -> Result<Response<GetSandboxProviderEnvironmentResponse>, Status> {
+    if enforcer::is_enforcer(&request) {
+        return enforcer::provider_environment(state, request.get_ref())
+            .await
+            .map(Response::new);
+    }
     let sandbox_id = request.get_ref().sandbox_id.clone();
     let supports_static_credential_bindings = request.get_ref().supports_static_credential_bindings;
     let supports_stable_placeholder_environment_keys = request
@@ -4168,6 +4213,7 @@ pub async fn build_provider_environment_snapshot_from_inputs(
             )));
         }
         values.push(ProviderEnvironmentValue {
+            workload_placeholder: String::new(),
             name: name.clone(),
             value,
             expiration_time: provider_environment
@@ -4209,8 +4255,12 @@ fn provider_environment_response(
     let mut static_credential_bindings = HashMap::new();
     let mut non_secret_environment_keys = Vec::new();
     let mut stable_placeholder_environment_keys = Vec::new();
+    let mut workload_placeholders = HashMap::new();
     for value in snapshot.values {
         environment.insert(value.name.clone(), value.value);
+        if !value.workload_placeholder.is_empty() {
+            workload_placeholders.insert(value.name.clone(), value.workload_placeholder);
+        }
         if value.stable_placeholder {
             stable_placeholder_environment_keys.push(value.name.clone());
         }
@@ -4244,6 +4294,7 @@ fn provider_environment_response(
         provider_attachment_epoch: snapshot.provider_attachment_epoch,
         policy_hash: snapshot.policy_hash,
         readiness_reason: snapshot.readiness_reason,
+        workload_placeholders,
     }
 }
 
@@ -4379,8 +4430,7 @@ async fn handle_update_config_inner(
             validate_no_reserved_provider_policy_keys(&new_policy)?;
             new_policy = validate_and_canonicalize_policy(new_policy)?;
             validate_policy_safety(&new_policy)?;
-            crate::middleware::validate_policy(state.middleware_registry.as_ref(), &new_policy)
-                .await?;
+            crate::middleware::validate_policy_for_gateway(state, &new_policy).await?;
             validate_candidate_effective_policy(&new_policy, &[])?;
             if !policy_static_credential_endpoint_bindings(Some(&new_policy))?.is_empty() {
                 return Err(Status::failed_precondition(
@@ -4811,7 +4861,7 @@ async fn handle_update_config_inner(
     new_policy = validate_and_canonicalize_policy(new_policy)?;
     let backfill_policy = should_backfill_policy.then(|| new_policy.clone());
     validate_policy_safety(&new_policy)?;
-    crate::middleware::validate_policy(state.middleware_registry.as_ref(), &new_policy).await?;
+    crate::middleware::validate_policy_for_gateway(state, &new_policy).await?;
     let provider_layers =
         provider_policy_layers_for_sandbox(state, &workspace, &sandbox, &spec.providers).await?;
     validate_candidate_effective_policy(&new_policy, &provider_layers)?;
@@ -5022,9 +5072,13 @@ pub(super) async fn handle_get_sandbox_policy_status(
         "no policy revision found for this sandbox"
     };
     let record = record.ok_or_else(|| Status::not_found(not_found_msg))?;
+    let mut revision = policy_record_to_revision(&record, true)?;
+    if !req.global {
+        pending_until_enforced(state, &mut revision, active_version);
+    }
 
     Ok(Response::new(GetSandboxPolicyStatusResponse {
-        revision: Some(policy_record_to_revision(&record, true)?),
+        revision: Some(revision),
         active_version,
     }))
 }
@@ -5094,9 +5148,19 @@ pub(super) async fn handle_list_sandbox_policies(
             .flatten(),
     );
 
+    let active_version = sandbox
+        .as_ref()
+        .filter(|_| !req.global)
+        .map(Sandbox::current_policy_version);
     let revisions = records
         .iter()
-        .map(|r| policy_record_to_revision(r, false))
+        .map(|r| {
+            let mut revision = policy_record_to_revision(r, false)?;
+            if let Some(active_version) = active_version {
+                pending_until_enforced(state, &mut revision, active_version);
+            }
+            Ok(revision)
+        })
         .collect::<Result<Vec<_>, Status>>()?;
 
     Ok(Response::new(ListSandboxPoliciesResponse {
@@ -5105,10 +5169,31 @@ pub(super) async fn handle_list_sandbox_policies(
     }))
 }
 
+/// A sandbox revision the supervisor loaded is still pending until the
+/// native-network enforcer accepts it too.
+fn pending_until_enforced(
+    state: &ServerState,
+    revision: &mut SandboxPolicyRevision,
+    active_version: u32,
+) {
+    if state.compute.native_network().is_some()
+        && revision.status == PolicyStatus::Loaded as i32
+        && revision.version > active_version
+    {
+        revision.status = PolicyStatus::Pending as i32;
+    }
+}
+
 fn bounded_configuration_diagnostic(message: &str) -> String {
     message
         .chars()
-        .filter(|character| !character.is_control())
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
         .take(512)
         .collect()
 }
@@ -5147,7 +5232,22 @@ pub(super) async fn handle_report_sandbox_configuration(
     state: &Arc<ServerState>,
     request: Request<openshell_core::proto::ReportSandboxConfigurationRequest>,
 ) -> Result<Response<openshell_core::proto::ReportSandboxConfigurationResponse>, Status> {
+    // The report holds several sandbox records; keep it off the caller's
+    // stack (clippy::large_futures).
+    Box::pin(report_sandbox_configuration(state, request)).await
+}
+
+async fn report_sandbox_configuration(
+    state: &Arc<ServerState>,
+    request: Request<openshell_core::proto::ReportSandboxConfigurationRequest>,
+) -> Result<Response<openshell_core::proto::ReportSandboxConfigurationResponse>, Status> {
     use openshell_core::proto::ConfigurationAdmissionState;
+    if enforcer::is_enforcer(&request) {
+        enforcer::report_configuration(state, request.into_inner()).await?;
+        return Ok(Response::new(
+            openshell_core::proto::ReportSandboxConfigurationResponse {},
+        ));
+    }
     let sandbox_id = request.get_ref().sandbox_id.clone();
     crate::auth::guard::enforce_sandbox_scope(&request, &sandbox_id)?;
     let mut admission = request
@@ -5216,6 +5316,7 @@ pub(super) async fn handle_report_sandbox_configuration(
     }
     if reported == ConfigurationAdmissionState::Accepted {
         let mut config_request = Request::new(GetSandboxConfigRequest {
+            sandbox_id: String::new(),
             supported_capabilities: vec![
                 openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
             ],
@@ -5237,6 +5338,7 @@ pub(super) async fn handle_report_sandbox_configuration(
         // Runtime error strings may contain parser payloads. Only gateway-authored
         // diagnostics may be exposed verbatim through public sandbox status.
         let mut config_request = Request::new(GetSandboxConfigRequest {
+            sandbox_id: String::new(),
             supported_capabilities: vec![
                 openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
             ],
@@ -5395,6 +5497,36 @@ pub async fn record_policy_apply_result(
             .collect::<String>()
     });
     let version_i64 = i64::from(version);
+    // The enforcer writes revision rows too, so in native-network mode the
+    // row and the current version change under the sandbox's guard.
+    let _guard = if loaded || state.compute.native_network().is_some() {
+        Some(acquire_policy_guard(state, sandbox_id).await?)
+    } else {
+        None
+    };
+    if loaded
+        && state.compute.native_network().is_some()
+        && let Some(rejected) = enforcer::rejected_revision(state, sandbox_id, version).await?
+    {
+        // The revision stays failed, and records that the supervisor
+        // loaded it for a later enforcer acceptance.
+        state
+            .store
+            .update_policy_status(
+                sandbox_id,
+                version_i64,
+                "failed",
+                rejected.load_error.as_deref(),
+                Some(current_time_ms()),
+            )
+            .await
+            .map_err(|error| Status::internal(format!("update policy status failed: {error}")))?;
+        info!(
+            sandbox_id,
+            version, source, "the enforcer rejected this policy revision; keeping it failed"
+        );
+        return Ok(());
+    }
     let updated = state
         .store
         .update_policy_status(
@@ -5410,73 +5542,99 @@ pub async fn record_policy_apply_result(
         return Err(Status::not_found("policy revision not found"));
     }
     if loaded {
-        let newest_loaded = {
-            let Some(_mutation_guard) = state
-                .compute
-                .sandbox_mutation_guard_by_id(sandbox_id)
-                .await
-                .map_err(|error| {
-                    super::persistence_error_to_status(error, "acquire policy mutation lock")
-                })?
-            else {
-                return Err(Status::not_found("sandbox not found"));
-            };
-            let sandbox = state
-                .store
-                .get_message::<Sandbox>(sandbox_id)
-                .await
-                .map_err(|error| Status::internal(format!("fetch sandbox failed: {error}")))?
-                .ok_or_else(|| Status::not_found("sandbox not found"))?;
-            let current_version = sandbox.current_policy_version();
-            if current_version > version {
-                // A result can arrive after a newer revision loaded, such as
-                // one queued by a replaced supervisor session. The newer
-                // policy stays active, and so does its endpoint inventory.
-                current_version
-            } else {
-                let endpoint_reset = endpoint_status::endpoint_status_reset_for_loaded_policy(
-                    state.as_ref(),
-                    &sandbox,
-                    version_i64,
-                )
-                .await?;
-                let updated = state
-                    .store
-                    .update_message_cas::<Sandbox, _>(sandbox_id, 0, |sandbox| {
-                        if sandbox.current_policy_version() < version {
-                            sandbox.set_current_policy_version(version);
-                        }
-                        if let Some(endpoints) = &endpoint_reset {
-                            endpoint_status::reset_endpoint_statuses(
-                                sandbox,
-                                endpoints,
-                                &prost_types::Timestamp::default(),
-                            );
-                        }
-                    })
-                    .await
-                    .map_err(|error| {
-                        super::persistence_error_to_status(error, "update current_policy_version")
-                    })?;
-                state.sandbox_index.update_from_sandbox(&updated);
-                state.sandbox_watch_bus.notify(sandbox_id);
-                updated.current_policy_version()
-            }
-        };
-        // Supersede below the newest loaded revision, after the current
-        // version settles. Of two results racing, the one finishing last then
-        // supersedes the older revision, even when the older revision's status
-        // write landed after the newer result superseded it.
-        let _ = state
-            .store
-            .supersede_older_policies(sandbox_id, i64::from(newest_loaded))
-            .await;
+        advance_and_supersede(state, sandbox_id, version).await?;
     }
     info!(
         sandbox_id,
         version, status, source, "sandbox reported policy load result"
     );
     Ok(())
+}
+
+async fn acquire_policy_guard(
+    state: &Arc<ServerState>,
+    sandbox_id: &str,
+) -> Result<crate::compute::MutationGuard, Status> {
+    state
+        .compute
+        .sandbox_mutation_guard_by_id(sandbox_id)
+        .await
+        .map_err(|error| super::persistence_error_to_status(error, "acquire policy mutation lock"))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))
+}
+
+/// Make `version` current once it loaded, then supersede the revisions below
+/// the current version. The caller holds the sandbox's mutation guard, so of
+/// two results racing, the later one supersedes the older revision.
+async fn advance_and_supersede(
+    state: &Arc<ServerState>,
+    sandbox_id: &str,
+    version: u32,
+) -> Result<(), Status> {
+    let current = advance_current_policy_version(state, sandbox_id, version).await?;
+    let _ = state
+        .store
+        .supersede_older_policies(sandbox_id, i64::from(current))
+        .await;
+    Ok(())
+}
+
+/// Make `version` the sandbox's current policy version once it loaded, and
+/// return the current version. A version below the current one leaves it.
+/// In native-network mode a version is current only once the enforcer has
+/// accepted it too, so the advance stops at the enforcer's accepted version.
+/// The caller holds the sandbox's mutation guard.
+async fn advance_current_policy_version(
+    state: &Arc<ServerState>,
+    sandbox_id: &str,
+    version: u32,
+) -> Result<u32, Status> {
+    let sandbox = state
+        .store
+        .get_message::<Sandbox>(sandbox_id)
+        .await
+        .map_err(|error| Status::internal(format!("fetch sandbox failed: {error}")))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    let current_version = sandbox.current_policy_version();
+    let version = if state.compute.native_network().is_some() {
+        crate::compute::accepted_enforcer_admission(&sandbox)
+            .map_or(0, |admission| version.min(admission.policy_version))
+    } else {
+        version
+    };
+    if current_version >= version {
+        // A result can arrive after a newer revision loaded, such as one
+        // queued by a replaced supervisor session. The newer policy stays
+        // active, and so does its endpoint inventory.
+        return Ok(current_version);
+    }
+    let endpoint_reset = endpoint_status::endpoint_status_reset_for_loaded_policy(
+        state.as_ref(),
+        &sandbox,
+        i64::from(version),
+    )
+    .await?;
+    let updated = state
+        .store
+        .update_message_cas::<Sandbox, _>(sandbox_id, 0, |sandbox| {
+            if sandbox.current_policy_version() < version {
+                sandbox.set_current_policy_version(version);
+            }
+            if let Some(endpoints) = &endpoint_reset {
+                endpoint_status::reset_endpoint_statuses(
+                    sandbox,
+                    endpoints,
+                    &prost_types::Timestamp::default(),
+                );
+            }
+        })
+        .await
+        .map_err(|error| {
+            super::persistence_error_to_status(error, "update current_policy_version")
+        })?;
+    state.sandbox_index.update_from_sandbox(&updated);
+    state.sandbox_watch_bus.notify(sandbox_id);
+    Ok(updated.current_policy_version())
 }
 
 // ---------------------------------------------------------------------------
@@ -9398,6 +9556,7 @@ mod tests {
             &state,
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
+                    sandbox_id: String::new(),
                     name: "admission".to_string(),
                     workspace_scope: Some(openshell_core::proto::workspace_selector(
                         "default".to_string(),
@@ -9586,6 +9745,7 @@ mod tests {
             &state,
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
+                    sandbox_id: String::new(),
                     name: "image-admission".to_string(),
                     workspace_scope: Some(openshell_core::proto::workspace_selector(
                         "default".to_string(),
@@ -9619,6 +9779,7 @@ mod tests {
             &state,
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
+                    sandbox_id: String::new(),
                     name: "image-admission".to_string(),
                     workspace_scope: Some(openshell_core::proto::workspace_selector(
                         "default".to_string(),
@@ -9887,6 +10048,7 @@ mod tests {
                 &state,
                 with_sandbox(
                     Request::new(GetSandboxConfigRequest {
+                        sandbox_id: String::new(),
                         name: sandbox_id.clone(),
                         workspace_scope: None,
                         ..Default::default()
@@ -9936,6 +10098,7 @@ mod tests {
             &state,
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
+                    sandbox_id: String::new(),
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
                     ..Default::default()
@@ -10001,6 +10164,7 @@ mod tests {
                 &state,
                 with_sandbox(
                     Request::new(GetSandboxConfigRequest {
+                        sandbox_id: String::new(),
                         name: sandbox_id.clone(),
                         workspace_scope: None,
                         ..Default::default()
@@ -10158,6 +10322,7 @@ mod tests {
             &state,
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
+                    sandbox_id: String::new(),
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
                     ..Default::default()
@@ -10270,6 +10435,7 @@ mod tests {
             &state,
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
+                    sandbox_id: String::new(),
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
                     ..Default::default()
@@ -10340,6 +10506,7 @@ mod tests {
             &state,
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
+                    sandbox_id: String::new(),
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
                     ..Default::default()
@@ -12208,6 +12375,7 @@ mod tests {
         }
         let req = with_sandbox(
             Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "sb-b".to_string(),
                 workspace_scope: None,
                 ..Default::default()
@@ -12225,6 +12393,7 @@ mod tests {
         let state = test_server_state().await;
         let req = with_sandbox(
             Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "missing-sandbox".to_string(),
                 workspace_scope: None,
                 ..Default::default()
@@ -12264,6 +12433,7 @@ mod tests {
         state.store.put_message(&sandbox).await.unwrap();
         let req = with_sandbox(
             Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "self".to_string(),
                 workspace_scope: None,
                 ..Default::default()
@@ -12280,6 +12450,7 @@ mod tests {
         let state = test_server_state().await;
         let req = with_sandbox(
             Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "self".to_string(),
                 workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
                 ..Default::default()
@@ -12496,6 +12667,7 @@ mod tests {
         sandbox.set_phase(SandboxPhase::Provisioning as i32);
         state.store.put_message(&sandbox).await.unwrap();
         let req = with_user(Request::new(GetSandboxConfigRequest {
+            sandbox_id: String::new(),
             name: "x".to_string(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 "default".to_string(),
@@ -12733,6 +12905,7 @@ mod tests {
         handle_get_sandbox_config(
             state,
             with_user(Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: sandbox.object_name().to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     (sandbox.object_workspace()).to_string(),
@@ -12851,6 +13024,7 @@ mod tests {
         let first = handle_get_sandbox_config(
             &state,
             with_user(Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "snapshot-consistency".to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
@@ -12877,6 +13051,7 @@ mod tests {
         let second = handle_get_sandbox_config(
             &state,
             with_user(Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "snapshot-consistency".to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
@@ -13627,6 +13802,7 @@ mod tests {
         let response = handle_get_sandbox_config(
             &state,
             with_user(Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "mcp-default-composed".to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
@@ -14553,6 +14729,7 @@ mod tests {
         let error = handle_get_sandbox_config(
             &state,
             with_user(Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "invalid-composed-policy".to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
@@ -14700,6 +14877,7 @@ mod tests {
             &state,
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
+                    sandbox_id: String::new(),
                     name: "invalid-legacy".to_string(),
                     supported_capabilities: vec![
                         openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
@@ -15383,6 +15561,7 @@ mod tests {
         let config = handle_get_sandbox_config(
             &state,
             with_user(Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "policy-binding".to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
@@ -15509,6 +15688,7 @@ mod tests {
         let next_config = handle_get_sandbox_config(
             &state,
             with_user(Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "policy-binding".to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
@@ -15576,6 +15756,7 @@ mod tests {
         let unbound_config = handle_get_sandbox_config(
             &state,
             with_user(Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "policy-binding".to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
@@ -16924,6 +17105,7 @@ mod tests {
         let response = handle_get_sandbox_config(
             &state,
             with_user(Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "global-profile-sandbox".to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
@@ -24054,6 +24236,7 @@ mod tests {
         let request = || {
             Request::new(GetSandboxConfigRequest {
                 name: "cedar".to_string(),
+                sandbox_id: String::new(),
                 supported_capabilities: vec![
                     openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
                 ],
@@ -25031,6 +25214,7 @@ mod tests {
 
         let alpha_req = with_sandbox(
             Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "work".to_string(),
                 workspace_scope: None,
                 ..Default::default()
@@ -25045,6 +25229,7 @@ mod tests {
 
         let beta_req = with_sandbox(
             Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "work".to_string(),
                 workspace_scope: None,
                 ..Default::default()
@@ -26828,6 +27013,7 @@ mod tests {
         let err = handle_get_sandbox_config(
             &state,
             non_member_request(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: "other".to_string(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "other-workspace".to_string(),
@@ -26916,6 +27102,7 @@ mod tests {
                     ..Default::default()
                 },
                 ProviderEnvironmentValue {
+                    workload_placeholder: String::new(),
                     name: "TOKEN".into(),
                     value: "secret".into(),
                     expiration_time: openshell_core::time::timestamp_from_millis(123).ok(),

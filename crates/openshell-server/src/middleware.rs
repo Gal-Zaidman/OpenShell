@@ -1,9 +1,41 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::ServerState;
 use openshell_core::proto::SandboxPolicy;
 use openshell_supervisor_middleware::MiddlewareRegistry;
 use tonic::Status;
+
+/// Validate a policy's middleware against this gateway's registry and mode.
+pub async fn validate_policy_for_gateway(
+    state: &ServerState,
+    policy: &SandboxPolicy,
+) -> Result<(), Status> {
+    validate_policy(state.middleware_registry.as_ref(), policy).await?;
+    if state.compute.native_network().is_some() {
+        reject_builtin_middleware(policy).map_err(|error| {
+            Status::invalid_argument(format!("policy middleware validation failed: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
+/// In native-network mode the supervisor runs no proxy, so built-in
+/// middleware would be enforced by no one. Registration names can't use the
+/// `openshell/` prefix, so it identifies exactly the built-ins.
+pub fn reject_builtin_middleware(policy: &SandboxPolicy) -> Result<(), String> {
+    match policy
+        .network_middlewares
+        .iter()
+        .find(|(_, config)| config.middleware.starts_with("openshell/"))
+    {
+        Some((name, config)) => Err(format!(
+            "built-in middleware '{}' used by config '{name}' isn't enforced in native-network mode",
+            config.middleware
+        )),
+        None => Ok(()),
+    }
+}
 
 /// Validate implementation-owned middleware config, and the HTTP hook version
 /// rules, before accepting a policy.

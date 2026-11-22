@@ -348,6 +348,7 @@ pub async fn handle_refresh_sandbox_token(
         ));
     } else {
         let mut config_request = Request::new(GetSandboxConfigRequest {
+            sandbox_id: String::new(),
             supported_capabilities: vec![
                 openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
             ],

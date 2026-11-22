@@ -1428,32 +1428,31 @@ where
                 Principal::Peer(_) if !crate::auth::method_authz::is_peer_callable(&path) => {
                     method_denied("gateway peer principals may not call this method")
                 }
-                Principal::Supervisor(ref host)
-                    if host.identity.role == openshell_supervisor_control::HostRole::Enforcer
-                        && !crate::auth::method_authz::is_enforcer_callable(&path) =>
-                {
-                    method_denied(
-                        "enforcer tokens may call only the assignment stream and the enforcer's \
-                         sandbox configuration methods",
-                    )
-                }
-                Principal::Supervisor(ref host)
-                    if host.identity.role == openshell_supervisor_control::HostRole::Supervisor
-                        && !crate::auth::method_authz::is_supervisor_callable(&path) =>
-                {
-                    method_denied(
-                        "supervisor tokens may call only the supervisor assignment stream",
-                    )
-                }
+                Principal::Supervisor(ref host) => match host.identity.role {
+                    openshell_supervisor_control::HostRole::Enforcer
+                        if !crate::auth::method_authz::is_enforcer_callable(&path) =>
+                    {
+                        method_denied(
+                            "enforcer tokens may call only the assignment stream and the \
+                             enforcer's sandbox configuration methods",
+                        )
+                    }
+                    openshell_supervisor_control::HostRole::Supervisor
+                        if !crate::auth::method_authz::is_supervisor_callable(&path) =>
+                    {
+                        method_denied(
+                            "supervisor tokens may call only the supervisor assignment stream",
+                        )
+                    }
+                    openshell_supervisor_control::HostRole::Enforcer
+                    | openshell_supervisor_control::HostRole::Supervisor => None,
+                },
                 Principal::Anonymous => {
                     return Ok(status_response(tonic::Status::unauthenticated(
                         "anonymous callers may not call authenticated methods",
                     )));
                 }
-                Principal::Operator(_)
-                | Principal::Sandbox(_)
-                | Principal::Peer(_)
-                | Principal::Supervisor(_) => None,
+                Principal::Operator(_) | Principal::Sandbox(_) | Principal::Peer(_) => None,
             };
             if let Some((denial, status)) = denial {
                 audit::emit_authorization_denial_for(&path, &origin, &principal, denial);

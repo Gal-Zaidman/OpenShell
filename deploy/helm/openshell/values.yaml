@@ -184,9 +184,10 @@ supervisor:
     # -- Workload boundary TLS listener port.
     boundaryPort: 5500
 
-# An external enforcer outside the sandbox enforces network policy. Enabling
-# it runs every new sandbox in native-network mode and renders the Kubernetes
-# driver's external_enforcer table. Requires supervisor_topology = "node".
+# An external enforcer outside the sandbox enforces network policy and injects
+# credentials. Enabling it runs every new sandbox in native-network mode and
+# renders the Kubernetes driver's external_enforcer table. Requires
+# supervisor_topology = "node".
 externalEnforcer:
   # -- Run new sandboxes in native-network mode under an external enforcer.
   enabled: false
