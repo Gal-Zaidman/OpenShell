@@ -221,6 +221,13 @@ fails closed.
   `shared_supervisor.token_secret_name` Secret in `service_namespace`, which
   the supervisor Pod mounts, and names a missing Secret or a denied patch in
   the retried error.
+- **Pod identity.** The driver registers
+  `shared_supervisor.service_account_name`, the ServiceAccount the supervisor
+  Pods run as, with the controller (`require_host_identity`). A projected
+  ServiceAccount token sent with a supervisor token must resolve to a live Pod
+  of that account. With `shared_supervisor.require_identity_token`, a
+  supervisor token without one is refused, so a copy of the token Secret alone
+  admits no caller.
 - **Create and start.** The driver creates a per-sandbox egress allowance
   `os-shared-control-<id>` from the workload Pod to the Pods the shared
   supervisor's Service selects, on the runtime port, binds its UID and

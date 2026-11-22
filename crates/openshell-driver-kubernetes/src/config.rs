@@ -236,6 +236,13 @@ pub struct SharedSupervisorConfig {
     /// gateway-minted supervisor token (key `token`); the supervisor Pod
     /// mounts it and presents the token on its assignment stream.
     pub token_secret_name: String,
+    /// `ServiceAccount` in `service_namespace` the supervisor Pods run as; a
+    /// pod-bound token for it accompanies the supervisor token.
+    pub service_account_name: String,
+    /// Refuse a supervisor token without the pod-bound token. A present
+    /// token is verified either way.
+    #[serde(default)]
+    pub require_identity_token: bool,
 }
 
 impl SharedSupervisorConfig {
@@ -250,6 +257,11 @@ impl SharedSupervisorConfig {
         }
         if !is_dns_subdomain(&self.token_secret_name) {
             return Err("shared_supervisor token_secret_name must be a DNS subdomain name".into());
+        }
+        if !is_dns_subdomain(&self.service_account_name) {
+            return Err(
+                "shared_supervisor service_account_name must be a DNS subdomain name".into(),
+            );
         }
         Ok(())
     }
@@ -1212,6 +1224,8 @@ mod tests {
             service_namespace: "openshell".to_string(),
             runtime_port: 8443,
             token_secret_name: "openshell-supervisor-token".to_string(),
+            service_account_name: "openshell-supervisor".to_string(),
+            require_identity_token: false,
         };
         let gateway = |shared: Option<SharedSupervisorConfig>| KubernetesComputeConfig {
             supervisor_topology: Some(SupervisorTopology::Gateway),
@@ -1241,6 +1255,10 @@ mod tests {
             },
             SharedSupervisorConfig {
                 token_secret_name: "Not_A_Secret_Name".to_string(),
+                ..shared()
+            },
+            SharedSupervisorConfig {
+                service_account_name: "Not_A_Name".to_string(),
                 ..shared()
             },
         ] {

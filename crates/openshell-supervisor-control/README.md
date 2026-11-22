@@ -17,9 +17,14 @@ re-implementing the control contracts.
   are served at once and each instance has one durable owner: a member, its
   process, and an ownership term. Every member names itself in its hello; a
   hello without a member, or with an invalid one, is refused with the
-  `OPENSHELL_SUPERVISOR_POOL_*` setting to fix. One session per member: a
-  newer connection epoch of the same member process or a new process of the
-  member supersedes its stream, a delayed older hello is refused, and reports
+  `OPENSHELL_SUPERVISOR_POOL_*` setting to fix. `require_host_identity` names
+  the `HostAccount` whose pod-bound tokens, sent in
+  `HOST_IDENTITY_TOKEN_HEADER` with `SUPERVISOR_IDENTITY_TOKEN_AUDIENCE`,
+  prove that a supervisor token's holder is a supervisor Pod;
+  `HostAccount.identity_required` refuses a supervisor token without one.
+  One session per
+  member: a newer connection epoch of the same member process or a new
+  process of the member supersedes its stream, a delayed older hello is refused, and reports
   from superseded streams, acks of revisions never sent, regressing acks,
   and oversized reports are dropped. A stream ends when the token that opened
   it expires; hosted instances keep running. The pool's recovery deadline

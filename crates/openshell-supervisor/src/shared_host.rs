@@ -1042,9 +1042,29 @@ pub struct GatewayLink {
     pub token_file: PathBuf,
     /// Sizes the stream's message bounds; the host's limits.
     pub limits: PoolLimits,
+    /// File holding this Pod's projected `ServiceAccount` token, which proves
+    /// to the gateway that the supervisor token's holder is a supervisor Pod.
+    /// Re-read on every connection attempt, as the kubelet rotates it.
+    pub identity_token_file: PathBuf,
 }
 
 impl GatewayLink {
+    fn read_identity_token(&self) -> Result<tonic::metadata::AsciiMetadataValue> {
+        use miette::{IntoDiagnostic as _, WrapErr as _};
+
+        let path = &self.identity_token_file;
+        let contents = std::fs::read_to_string(path)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("read identity token {}", path.display()))?;
+        let token = contents.trim();
+        if token.is_empty() {
+            return Err(miette::miette!("the identity token file is empty"));
+        }
+        token
+            .parse()
+            .map_err(|_| miette::miette!("the identity token is not a valid header value"))
+    }
+
     /// Read the current supervisor token. A missing, empty, malformed, or
     /// already expired token is an error; the gateway keeps the file fresh,
     /// so the caller retries later.
@@ -1144,6 +1164,9 @@ impl GatewayConnector for GatewayLink {
             let token = self
                 .read_token()
                 .map_err(|error| format!("no usable supervisor token: {error}"))?;
+            let identity_token = self
+                .read_identity_token()
+                .map_err(|error| format!("no usable identity token: {error}"))?;
             let connect = openshell_core::grpc_client::connect_gateway_channel(endpoint);
             let channel = tokio::time::timeout_at(deadline, connect)
                 .await
@@ -1152,7 +1175,13 @@ impl GatewayConnector for GatewayLink {
             let mut client = SupervisorHostClient::with_interceptor(channel, token.interceptor())
                 .max_decoding_message_size(self.limits.max_gateway_message_bytes())
                 .max_encoding_message_size(self.limits.max_host_message_bytes());
-            let attach = client.attach(tokio_stream::wrappers::ReceiverStream::new(outbound));
+            let mut request =
+                tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(outbound));
+            request.metadata_mut().insert(
+                openshell_supervisor_control::HOST_IDENTITY_TOKEN_HEADER,
+                identity_token,
+            );
+            let attach = client.attach(request);
             let response = tokio::time::timeout_at(deadline, attach)
                 .await
                 .map_err(|_| {

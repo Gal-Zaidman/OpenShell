@@ -617,6 +617,17 @@ supervisor:
 The chart creates the supervisor Deployment and connects it to the gateway.
 Tune the pool through the top-level `supervisor` values.
 
+Each supervisor authenticates with a gateway-minted supervisor token and a
+Pod-bound token for the chart's `<release>-supervisor` ServiceAccount. Allow
+only cluster administrators to create Pods that use that ServiceAccount or to
+`create` its `serviceaccounts/token` subresource.
+
+Supervisors from earlier releases send no Pod-bound token, so the gateway
+admits a supervisor without one until you set
+`supervisor.requireIdentityToken=true`. Set it after an upgrade finishes
+rolling every supervisor Pod; from then on, a copy of the token Secret alone
+can't attach as a supervisor.
+
 The chart sets no supervisor affinity by default. The example rule places each
 supervisor replica on a different node, so losing one node leaves another
 supervisor to take over. Replace `openshell` in `app.kubernetes.io/instance`

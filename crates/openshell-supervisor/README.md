@@ -192,7 +192,11 @@ control listener: it dials the gateway and receives its assignments from it.
   expired token as a reason to retry later, and the gateway ends a stream
   when the token that opened it expires, so the host reconnects with the
   renewed one. The host never acts with any other identity and has no
-  Kubernetes identity. The stream starts with a hello carrying a per-process
+  Kubernetes API access. Beside the token, the host sends its Pod's projected
+  `ServiceAccount` token (audience `openshell-supervisor`) from
+  `--identity-token-file` (`OPENSHELL_SUPERVISOR_IDENTITY_TOKEN_FILE`) in the
+  `x-openshell-host-identity-token` header, re-read on every connection
+  attempt; the gateway refuses the supervisor token without it. The stream starts with a hello carrying a per-process
   instance id and a connection epoch; the gateway supersedes an older stream
   of the same process and refuses a delayed older connection.
 - **Assignments.** The gateway owns the desired set and sends it as complete
