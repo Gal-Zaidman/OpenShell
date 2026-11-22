@@ -430,6 +430,13 @@ pub struct ServerState {
     /// Optional K8s `ServiceAccount` authenticator for gateway peer RPCs.
     pub peer_authenticator: Option<Arc<auth::peer::PeerServiceAccountAuthenticator>>,
 
+    /// Resolves shared supervisors' identity tokens. Without it every
+    /// supervisor token is refused.
+    pub supervisor_identity_resolver: Option<Arc<auth::peer::CachingGatewayPeerResolver>>,
+
+    /// Refuse supervisor tokens that arrive without an identity token.
+    pub supervisor_identity_required: bool,
+
     /// Credentials that have recently logged on, so each records one
     /// authentication success rather than one per request.
     pub(crate) logons: auth::audit::Logons,
@@ -718,6 +725,8 @@ impl ServerState {
             compute_driver_authenticator: None,
             dedicated_warm_pool: None,
             peer_authenticator: None,
+            supervisor_identity_resolver: None,
+            supervisor_identity_required: false,
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
             provider_token_rate_limiter,
@@ -1065,6 +1074,37 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
+        let account = controller.host_account().ok_or_else(|| {
+            Error::config(
+                "the compute driver registered no ServiceAccount for shared supervisors, whose \
+                 pod-bound tokens prove their identity",
+            )
+        })?;
+        let client = kube::Client::try_default().await.map_err(|error| {
+            Error::config(format!(
+                "shared supervisors prove their Pod with Kubernetes TokenReview, but the \
+                 in-cluster client failed: {error}"
+            ))
+        })?;
+        let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
+            client,
+            &account.namespace,
+            openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
+            account.service_account.clone(),
+            Vec::new(),
+        ));
+        state.supervisor_identity_resolver =
+            Some(Arc::new(auth::peer::CachingGatewayPeerResolver::new(
+                resolver,
+                auth::peer::peer_token_cache_ttl_from_env(),
+            )));
+        state.supervisor_identity_required = account.identity_required;
+        info!(
+            namespace = %account.namespace,
+            service_account = %account.service_account,
+            required = account.identity_required,
+            "supervisor identity verification enabled"
+        );
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
