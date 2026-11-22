@@ -389,12 +389,16 @@ message NetworkBinary {
   reserved "harness";
 }
 
-// Request to get sandbox settings by sandbox name.
+// Request to get sandbox settings.
 message GetSandboxConfigRequest {
   // Workspace scope. Select one named workspace; authenticated sandbox callers may omit it during bootstrap.
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 3;
   string name = 1;
-  // Policy capabilities of sandbox-authenticated callers receiving config.
+  // Native-network enforcer callers only, which select the sandbox by ID and
+  // leave `name` and `workspace_scope` empty. Rejected from other callers.
+  string sandbox_id = 4;
+  // Policy capabilities of sandbox-authenticated and enforcer callers
+  // receiving config.
   repeated string supported_capabilities = 5;
 
 }
@@ -466,6 +470,8 @@ message SandboxConfigSnapshot {
   uint64 settings_revision = 17;
   // Explicit application ingress allowlist. Absent means no app routes.
   repeated SandboxServiceRoute service_routes = 18;
+  bool activation_pending = 19;
+  uint64 enforcer_provider_env_revision = 20;
 }
 
 // Response containing effective sandbox settings and policy, projected from
@@ -517,6 +523,14 @@ message GetSandboxConfigResponse {
   // Monotonic revision of the sandbox-scoped settings row.
   uint64 settings_revision = 17;
   repeated SandboxServiceRoute service_routes = 18;
+  // Native-network mode: the gateway holds this instance's first activation
+  // until the enforcer accepts it. Neither activate nor report a rejection;
+  // poll again. Never set for an admitted configuration.
+  bool activation_pending = 19;
+  // Native-network mode: the provider environment revision the enforcer
+  // accepted for this runtime generation, or 0. A supervisor installs a new
+  // provider revision only once it equals this.
+  uint64 enforcer_provider_env_revision = 20;
 }
 
 // Gateway-declared service installed by a supervisor; this does not grant

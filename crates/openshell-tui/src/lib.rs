@@ -2645,7 +2645,10 @@ fn sandbox_notes_for_view(
         status.conditions.iter().find(|condition| {
             matches!(condition.r#type.as_str(), "ConfigurationReady" | "Ready")
                 && condition.status == "False"
-                && condition.reason == "ConfigurationInvalid"
+                && matches!(
+                    condition.reason.as_str(),
+                    "ConfigurationInvalid" | "EnforcerRejected"
+                )
         })
     });
     let Some(rejection) = rejection else {

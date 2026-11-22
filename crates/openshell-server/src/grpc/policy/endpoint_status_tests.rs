@@ -597,6 +597,7 @@ async fn report_endpoint_status_rejects_stale_configuration_epoch() {
         &state,
         with_sandbox(
             Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: sandbox_id.to_string(),
                 workspace_scope: None,
                 ..Default::default()
@@ -2122,6 +2123,7 @@ async fn report_endpoint_status_is_session_bound_and_retry_idempotent() {
         &state,
         with_sandbox(
             Request::new(GetSandboxConfigRequest {
+                sandbox_id: String::new(),
                 name: sandbox_id.to_string(),
                 workspace_scope: None,
                 ..Default::default()

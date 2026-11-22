@@ -59,7 +59,8 @@ identifies the service being exposed.
 - Requests whose primary resource is a workspace use `name`, not
   `workspace_scope`.
 - Document every request that permits an omitted selector. Current exceptions
-  are platform provider-profile scope and authenticated sandbox bootstrap.
+  are platform provider-profile scope, authenticated sandbox bootstrap, and the
+  native-network enforcer, which selects a sandbox by ID.
 
 ## Field and message design
 
@@ -109,7 +110,9 @@ a gateway and the supervisor process it shares among its sandboxes: the
 supervisor attaches, the gateway sends complete assignment snapshots, and the
 supervisor reports what it hosts. It is a version-locked deployment protocol
 served on the gateway listener but authorized only for the gateway-minted
-supervisor token (`auth_mode: "supervisor"`). It is not imported by
+supervisor token (`auth_mode: "supervisor"`) and, in native-network mode, the
+gateway-minted enforcer token, which attaches with the enforcer role and may
+call only the enforcer's methods. It is not imported by
 `openshell.proto`, so SDK generation and
 gRPC reflection exclude it; the server's schema inventory test classifies it
 explicitly. `RegisterSupervisor` on the same private service is the deferred dedicated warm

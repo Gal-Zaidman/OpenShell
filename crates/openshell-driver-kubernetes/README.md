@@ -678,6 +678,15 @@ in the gateway configuration reference, including the refusal of the Multus
 annotation domains, which would let a sandbox creator add a network interface
 the enforcer doesn't own. The gateway reads the mode and the
 resolvers through `ComputeDriverFactory::native_network`.
+Each launch patches the Sandbox with the workload Pod's UID in
+`openshell.ai/sandbox-runtime-workload-uid` and the gateway's runtime
+generation in `openshell.ai/sandbox-runtime-gateway-generation`. An enforcer
+matches a Pod to the generation it reports against through these two
+annotations.
+Create marks a native-network Sandbox with `openshell.ai/native-network:
+"true"`. Stored-resource admission refuses a Sandbox whose mark differs from the
+current mode, so reconcile suspends it and launch, restart and image update
+fail with `FailedPrecondition`.
 
 With `external_enforcer.network.supervisor`, the boundary listener dials the workload
 node's supervisor at its address on that network, with the runtime port,

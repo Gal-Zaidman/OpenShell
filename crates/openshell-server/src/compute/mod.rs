@@ -11,8 +11,9 @@ pub mod provisioning_deadline;
 mod provisioning_operation;
 pub mod rootfs_tar;
 
+pub use mutation_guard::MutationGuard;
 pub use mutation_guard::MutationScope;
-use mutation_guard::{LocalMutationGuard, LocalMutationLocks, MutationGuard};
+use mutation_guard::{LocalMutationGuard, LocalMutationLocks};
 
 use crate::grpc::policy::SANDBOX_SETTINGS_OBJECT_TYPE;
 use crate::otel_tracing::TraceContextInterceptor;
@@ -2788,9 +2789,13 @@ impl ComputeRuntime {
                 Ok(settled)
             }
             Err(err) => {
-                if let Some(terminal) = self
-                    .recover_failed_lifecycle(&lifecycle_guard, &transition, &previous, true)
-                    .await
+                if let Some(terminal) = Box::pin(self.recover_failed_lifecycle(
+                    &lifecycle_guard,
+                    &transition,
+                    &previous,
+                    true,
+                ))
+                .await
                 {
                     return Ok(terminal);
                 }
@@ -3071,6 +3076,7 @@ impl ComputeRuntime {
                                 intent,
                             );
                         }
+                        apply_configuration_readiness(sandbox);
                     },
                 )
                 .await
@@ -3271,9 +3277,13 @@ impl ComputeRuntime {
                 settled,
             }) => {
                 provisioning_operation::ensure_current_result(&settled, &settled)?;
-                let _ = self
-                    .recover_failed_lifecycle(&lifecycle_guard, &settled, &previous, false)
-                    .await;
+                let _ = Box::pin(self.recover_failed_lifecycle(
+                    &lifecycle_guard,
+                    &settled,
+                    &previous,
+                    false,
+                ))
+                .await;
                 Err(Status::new(
                     err.code(),
                     format!("start sandbox failed: {}", err.message()),
@@ -5645,14 +5655,20 @@ impl ComputeRuntime {
                     sandbox_id,
                     sandbox_resource_version(&current),
                     |sandbox| {
-                        if let (Some(identity), Some(metadata)) =
+                        let new_generation = if let (Some(identity), Some(metadata)) =
                             (next_identity.as_ref(), sandbox.metadata.as_mut())
                         {
                             identity.write(&mut metadata.annotations);
-                        }
+                            true
+                        } else {
+                            false
+                        };
                         provisioning_operation::claim_record(sandbox);
                         let status = sandbox.status.get_or_insert_with(Default::default);
                         set_next_restart_at_ms(status, 0);
+                        if new_generation {
+                            reset_configuration_admission(status);
+                        }
                         upsert_ready_condition(
                             &mut sandbox.status,
                             SandboxCondition {
@@ -5665,6 +5681,9 @@ impl ComputeRuntime {
                                 transition_time: None,
                             },
                         );
+                        if new_generation {
+                            apply_configuration_readiness(sandbox);
+                        }
                     },
                 )
                 .await
@@ -8296,7 +8315,32 @@ fn sandbox_compute_runtime_identity(sandbox: &Sandbox) -> String {
         .unwrap_or_default()
 }
 
-fn sandbox_runtime_generation(
+/// The native-network enforcer's admission for the sandbox's current runtime
+/// generation.
+pub fn current_enforcer_admission(
+    sandbox: &Sandbox,
+) -> Option<&openshell_core::proto::SandboxConfigurationAdmission> {
+    let generation = sandbox_runtime_generation(sandbox).ok()?;
+    sandbox
+        .status
+        .as_ref()?
+        .enforcer_admission
+        .as_ref()
+        .filter(|admission| admission.instance_id == generation.as_str())
+}
+
+/// The native-network enforcer's admission when it is ACCEPTED for the
+/// sandbox's current runtime generation. A later rejection keeps the accepted
+/// tuple, so this is the newest configuration the enforcer enforces.
+pub fn accepted_enforcer_admission(
+    sandbox: &Sandbox,
+) -> Option<&openshell_core::proto::SandboxConfigurationAdmission> {
+    current_enforcer_admission(sandbox).filter(|admission| {
+        admission.state == i32::from(openshell_core::proto::ConfigurationAdmissionState::Accepted)
+    })
+}
+
+pub fn sandbox_runtime_generation(
     sandbox: &Sandbox,
 ) -> Result<openshell_core::sandbox_generation::SandboxGenerationId, String> {
     let persisted = sandbox.metadata.as_ref().and_then(|metadata| {
@@ -8351,6 +8395,7 @@ fn public_status_from_driver(
         next_restart_time: None,
         main_process_started_time: None,
         last_token_grant_failure: None,
+        enforcer_admission: None,
     }
 }
 
@@ -8506,6 +8551,9 @@ fn apply_driver_snapshot(
         status
             .configuration_admission
             .clone_from(&current_status.configuration_admission);
+        status
+            .enforcer_admission
+            .clone_from(&current_status.enforcer_admission);
         status.configuration_activated = current_status.configuration_activated;
         status.provisioning.clone_from(&current_status.provisioning);
     }
@@ -8602,9 +8650,35 @@ fn admitted_provisioning(
     Ok(Some(record))
 }
 
+/// `ConfigurationReady` reason while a native-network sandbox waits for the
+/// enforcer to accept its runtime generation.
+pub const ENFORCER_PENDING: &str = "EnforcerPending";
+
+/// Why a native-network sandbox's workload waits, until the enforcer reports.
+pub const ENFORCER_PENDING_MESSAGE: &str =
+    "Waiting for the network enforcer to accept the configuration before workload activation";
+
+/// Reason a native-network sandbox's configuration condition carries while
+/// the enforcer rejects its current configuration.
+pub const ENFORCER_REJECTED: &str = "EnforcerRejected";
+
+pub fn enforcer_rejection_message(error: &str) -> String {
+    format!("The network enforcer rejected the configuration: {error}")
+}
+
 /// Configuration readiness is independent of compute/container readiness.
 pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
     use openshell_core::proto::ConfigurationAdmissionState;
+    let current_enforcer = current_enforcer_admission(sandbox);
+    let enforcer_accepted = current_enforcer.is_some_and(|admission| {
+        admission.state == i32::from(ConfigurationAdmissionState::Accepted)
+    });
+    let enforcer_rejected = current_enforcer.is_some_and(|admission| {
+        admission.state == i32::from(ConfigurationAdmissionState::Rejected)
+    });
+    let current_enforcer_error = current_enforcer
+        .map(|admission| admission.error.clone())
+        .unwrap_or_default();
     let Some(status) = sandbox.status.as_mut() else {
         return;
     };
@@ -8613,16 +8687,53 @@ pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
         return;
     };
     let accepted = admission.state == i32::from(ConfigurationAdmissionState::Accepted);
+    // Sandboxes created in native-network mode carry an enforcer admission;
+    // until the enforcer accepts their generation, a pending supervisor is
+    // waiting for it.
+    let enforcer_error = status
+        .enforcer_admission
+        .as_ref()
+        .filter(|_| admission.state == i32::from(ConfigurationAdmissionState::Pending))
+        .filter(|_| !enforcer_accepted)
+        .map(|_| current_enforcer_error.clone());
+    // A held supervisor reports the enforcer's rejection as its own.
+    let echoes_enforcer_rejection =
+        enforcer_rejected && admission.error == enforcer_rejection_message(&current_enforcer_error);
     let reason = if accepted {
         "ConfigurationAccepted"
+    } else if admission.state == i32::from(ConfigurationAdmissionState::Rejected)
+        && echoes_enforcer_rejection
+    {
+        ENFORCER_REJECTED
     } else if admission.state == i32::from(ConfigurationAdmissionState::Rejected) {
         "ConfigurationInvalid"
+    } else if enforcer_error.is_some() && enforcer_rejected {
+        ENFORCER_REJECTED
+    } else if enforcer_error.is_some() {
+        ENFORCER_PENDING
     } else {
         "ConfigurationPending"
     };
-    let desired_error = admission.error.clone();
+    // An accepted configuration whose update one side rejected keeps
+    // running; the update's rejection is reported separately.
+    let desired_rejection = if !admission.error.is_empty() {
+        Some(("ConfigurationInvalid", admission.error.clone()))
+    } else if !current_enforcer_error.is_empty() {
+        Some((
+            ENFORCER_REJECTED,
+            enforcer_rejection_message(&current_enforcer_error),
+        ))
+    } else {
+        None
+    };
     let message = if accepted {
         String::new()
+    } else if let Some(error) = enforcer_error {
+        if error.is_empty() {
+            ENFORCER_PENDING_MESSAGE.to_string()
+        } else {
+            enforcer_rejection_message(&error)
+        }
     } else if admission.error.is_empty() {
         "Waiting for effective configuration validation before workload activation".to_string()
     } else {
@@ -8638,12 +8749,12 @@ pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
         message: message.clone(),
         ..Default::default()
     });
-    if accepted && !desired_error.is_empty() {
+    if accepted && let Some((reason, message)) = desired_rejection {
         status.conditions.push(SandboxCondition {
             r#type: "DesiredConfigurationReady".to_string(),
             status: "False".to_string(),
-            reason: "ConfigurationInvalid".to_string(),
-            message: desired_error,
+            reason: reason.to_string(),
+            message,
             ..Default::default()
         });
     }
@@ -8999,13 +9110,7 @@ fn apply_lifecycle_phase(
                 image_preparation_timeout_seconds,
                 provisioning_repair_window_ms,
             ));
-            status.configuration_admission =
-                Some(openshell_core::proto::SandboxConfigurationAdmission {
-                    // Fence delayed registrations from the previous runtime.
-                    instance_id: uuid::Uuid::new_v4().to_string(),
-                    state: openshell_core::proto::ConfigurationAdmissionState::Pending.into(),
-                    ..Default::default()
-                });
+            reset_configuration_admission(status);
         }
     }
     upsert_ready_condition(
@@ -9018,6 +9123,16 @@ fn apply_lifecycle_phase(
             transition_time: None,
         },
     );
+}
+
+/// Make a new runtime generation wait for its supervisor's admission.
+fn reset_configuration_admission(status: &mut SandboxStatus) {
+    status.configuration_admission = Some(openshell_core::proto::SandboxConfigurationAdmission {
+        // Fence delayed registrations from the previous runtime.
+        instance_id: uuid::Uuid::new_v4().to_string(),
+        state: openshell_core::proto::ConfigurationAdmissionState::Pending.into(),
+        ..Default::default()
+    });
 }
 
 /// Whether a `Starting` transition boots fresh or restores retained state.

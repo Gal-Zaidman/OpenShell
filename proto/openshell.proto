@@ -1398,6 +1398,10 @@ message SandboxStatus {
   // failures before a configured endpoint or credential could be selected.
   // Matching grant success or a policy, provider, or supervisor reset clears it.
   TokenGrantFailureObservation last_token_grant_failure = 17;
+  // Native-network mode: the external enforcer's admission of the current
+  // configuration. `instance_id` is the runtime generation it programmed.
+  // Present, PENDING at first, on sandboxes created in native-network mode.
+  SandboxConfigurationAdmission enforcer_admission = 18;
 }
 
 // User-facing sandbox condition derived from platform or gateway observations.
@@ -3055,7 +3059,8 @@ message RevealSecretResponse {
   google.protobuf.Timestamp value_update_time = 2;
 }
 
-// Get sandbox provider environment request.
+// Get sandbox provider environment request. A native-network enforcer must
+// set both capabilities.
 message GetSandboxProviderEnvironmentRequest {
   // The sandbox ID.
   string sandbox_id = 1;
@@ -3132,6 +3137,9 @@ message GetSandboxProviderEnvironmentResponse {
   // require acknowledgment for declared or previously activated external
   // stable credentials; ordinary legacy delivery does not require it.
   bool supports_stable_placeholder_environment_keys = 12;
+  // Native-network enforcer callers only. The placeholder the workload
+  // receives for each static_credential_bindings key at this revision.
+  map<string, string> workload_placeholders = 13;
 }
 
 // Receivers treat UNSPECIFIED and unknown values as secret.
@@ -3156,6 +3164,10 @@ message ProviderEnvironmentValue {
   // provider revisions. Set only for STATIC_CREDENTIAL values whose binding
   // carries a workload_credential_handle.
   bool stable_placeholder = 6;
+  // Native-network enforcer callers only. The placeholder the workload
+  // receives for this STATIC_CREDENTIAL key at this provider revision. Not
+  // secret: the workload's environment holds it.
+  string workload_placeholder = 7;
 }
 
 // Complete provider environment state delivered to a supervisor. This is the

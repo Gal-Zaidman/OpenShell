@@ -88,6 +88,7 @@ async fn run_get_sandbox_config(
             supported_capabilities,
             name: sandbox_name.to_string(),
             workspace_scope: None,
+            sandbox_id: String::new(),
         })
         .await;
     match resp {

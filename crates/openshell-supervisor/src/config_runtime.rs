@@ -274,10 +274,22 @@ impl ConfigRuntime {
 
         let config_changed = result.config_revision != self.config_revision;
         let desired_identity = EnvironmentIdentity::from_settings(result);
+        // Workload placeholders of a revision the enforcer hasn't accepted
+        // would fail at the enforcer, so the installed revision stays.
+        let awaiting_enforcer = ctx.native_network
+            && result.provider_env_revision != result.enforcer_provider_env_revision;
+        if awaiting_enforcer && result.provider_env_revision != self.provider_env_revision {
+            debug!(
+                revision = result.provider_env_revision,
+                accepted_revision = result.enforcer_provider_env_revision,
+                "Deferring the provider credential install until the network enforcer accepts it"
+            );
+        }
         let provider_env_changed = match &provider {
             ProviderSource::Fetch => {
-                result.provider_env_revision != self.provider_env_revision
-                    || ctx.provider_readiness.needs_environment(&desired_identity)
+                !awaiting_enforcer
+                    && (result.provider_env_revision != self.provider_env_revision
+                        || ctx.provider_readiness.needs_environment(&desired_identity))
             }
             ProviderSource::Delivered(provider) => provider.is_some(),
         };
@@ -2707,6 +2719,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_network_installs_a_provider_revision_once_the_enforcer_accepts_it() {
+        let engine = Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).unwrap());
+        let initial = settings_poll_result(
+            Some(proto_policy_fixture()),
+            1,
+            openshell_core::proto::PolicySource::Sandbox,
+        );
+        let mut ctx = policy_poll_test_context(
+            engine,
+            LoadedPolicyOrigin::Gateway {
+                revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
+                has_last_valid_policy: true,
+            },
+            default_middleware_connector(),
+        );
+        ctx.native_network = true;
+        let state = ctx.provider_credentials.clone();
+        let (policy, polls, mut reports) = scripted_policy_gateway();
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        polls.send(initial.clone()).unwrap();
+        let task = tokio::spawn(run_policy_poll_loop_with_client(
+            ctx,
+            ScriptedProviderGateway { policy, requests },
+        ));
+        expect_policy_report(&mut reports, 1).await;
+
+        let mut rotated = initial.clone();
+        rotated.provider_env_revision = 2;
+        polls.send(rotated.clone()).unwrap();
+        assert!(
+            timeout(Duration::from_millis(200), received.recv())
+                .await
+                .is_err(),
+            "a revision the enforcer hasn't accepted is not fetched"
+        );
+
+        rotated.enforcer_provider_env_revision = 2;
+        polls.send(rotated).unwrap();
+        let (_, response) = timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("provider refresh requested")
+            .expect("poll loop active");
+        assert!(
+            response
+                .send(Ok(static_provider_environment(2, Some("rotated"))))
+                .is_ok()
+        );
+        timeout(Duration::from_secs(5), async {
+            while state.revision() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the accepted revision installs");
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
     async fn provider_poll_preserves_stable_delivery_across_rotation_failure_and_detach() {
         let engine = Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).unwrap());
         let initial = settings_poll_result(
@@ -2850,6 +2921,7 @@ mod tests {
             endpoint_status_rx: None,
             endpoint_policy: None,
             supervisor_session_id: tokio::sync::watch::channel(None).1,
+            native_network: false,
         }
     }
 

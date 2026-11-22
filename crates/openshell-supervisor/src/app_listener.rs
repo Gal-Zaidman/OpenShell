@@ -1406,6 +1406,8 @@ mod tests {
 
     fn installed(routes: Vec<SandboxServiceRoute>) -> SettingsPollResult {
         SettingsPollResult {
+            activation_pending: false,
+            enforcer_provider_env_revision: 0,
             service_routes: routes,
             settings_revision: 1,
             configuration_instance_id: "runtime-a".into(),

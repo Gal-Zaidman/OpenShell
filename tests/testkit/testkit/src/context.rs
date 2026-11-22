@@ -844,6 +844,7 @@ impl Sandbox {
             ],
             name: self.name.clone(),
             workspace_scope: self.handles.grpc.scope(),
+            sandbox_id: String::new(),
         };
         Ok(self
             .handles

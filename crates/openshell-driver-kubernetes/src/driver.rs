@@ -115,8 +115,15 @@ const ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION: &str =
 const ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE: &str =
     "openshell.ai/sandbox-runtime-launch-failure";
 const ANNOTATION_SANDBOX_RUNTIME_GENERATION: &str = "openshell.ai/sandbox-runtime-generation";
+/// Set to `true` on a Sandbox created in native-network mode.
+const ANNOTATION_NATIVE_NETWORK: &str = "openshell.ai/native-network";
 const ANNOTATION_SANDBOX_RUNTIME_READINESS: &str = "openshell.ai/sandbox-runtime-readiness";
 const ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: &str = "openshell.ai/sandbox-runtime-workload-uid";
+/// The gateway's runtime generation of the workload named by
+/// `ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID`, written in the same patch. It
+/// differs from `ANNOTATION_SANDBOX_RUNTIME_GENERATION`, the driver's own token.
+const ANNOTATION_SANDBOX_RUNTIME_GATEWAY_GENERATION: &str =
+    "openshell.ai/sandbox-runtime-gateway-generation";
 const ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: &str =
     "openshell.ai/sandbox-runtime-supervisor-uid";
 const ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC: &str =
@@ -2381,6 +2388,8 @@ impl KubernetesComputeDriver {
     async fn admit_stored_resources(&self, object: &DynamicObject) -> Result<(), tonic::Status> {
         validate_stored_kubernetes_pvc_mounts(&object.data["spec"]["podTemplate"]["spec"])
             .map_err(tonic::Status::failed_precondition)?;
+        check_native_network_mode(object, self.config.external_enforcer().is_some())
+            .map_err(tonic::Status::failed_precondition)?;
         if self.config.allow_driver_config && !self.config.resource_admission.enabled {
             return Ok(());
         }
@@ -2910,6 +2919,9 @@ impl KubernetesComputeDriver {
                 .is_some_and(|config| !config.fields.is_empty())
                 .to_string(),
         );
+        if self.config.external_enforcer().is_some() {
+            annotations.insert(ANNOTATION_NATIVE_NETWORK.to_string(), "true".to_string());
+        }
         add_trace_context_annotation(&mut annotations);
         annotations.extend(sandbox_runtime_bootstrap_claim(
             "create",
@@ -4196,6 +4208,8 @@ impl KubernetesComputeDriver {
         })?;
         let mut annotations = serde_json::json!({
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: workload_pod_uid.clone(),
+            ANNOTATION_SANDBOX_RUNTIME_GATEWAY_GENERATION:
+                launch_authentication.supervisor.runtime_generation.to_string(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: fence_uid.clone(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION: fence_generation.to_string(),
         });
@@ -8374,6 +8388,27 @@ async fn remove_scheduling_gates(pods: &Api<Pod>, name: &str) -> Result<(), Kube
     .map_err(KubernetesDriverError::from_kube)
 }
 
+/// Refuse a Sandbox created under the other native-network mode: its stored
+/// Pod template lacks, or still carries, the mode's network placement.
+fn check_native_network_mode(object: &DynamicObject, native_network: bool) -> Result<(), String> {
+    let created_native = object
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(ANNOTATION_NATIVE_NETWORK))
+        .is_some_and(|value| value == "true");
+    match (created_native, native_network) {
+        (true, false) => Err(
+            "the sandbox was created in native-network mode, which is now off; recreate it".into(),
+        ),
+        (false, true) => Err(
+            "the sandbox was created outside native-network mode, which is now on; recreate it"
+                .into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Whether workload Pod `uid` is bound to a node, or was deleted or replaced,
 /// which the launch then reports.
 fn workload_pod_scheduled_or_replaced(pod: Option<&Pod>, uid: &str) -> bool {
@@ -10023,6 +10058,7 @@ fn sandbox_runtime_suspension_completion_patch(resource_version: &str) -> serde_
                 ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: serde_json::Value::Null,
+                ANNOTATION_SANDBOX_RUNTIME_GATEWAY_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_TOPOLOGY: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_SESSION: serde_json::Value::Null,
@@ -10565,6 +10601,7 @@ mod tests {
                 crate::resource_admission::IDENTITIES.to_string(),
                 "{}".to_string(),
             ),
+            (ANNOTATION_NATIVE_NETWORK.to_string(), "true".to_string()),
         ]));
         stored.data = serde_json::json!({
             "spec": {
@@ -10587,7 +10624,7 @@ mod tests {
             .admit_stored_resources(&stored)
             .await
             .expect("reconcile admits the configured resource");
-        let error = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default())
+        let error = KubernetesComputeDriver::new_for_test(external_enforcer_config(None))
             .admit_stored_resources(&stored)
             .await
             .unwrap_err();
@@ -11498,6 +11535,28 @@ mod tests {
         launch_scheduled(&driver, scheduled_generation(&driver)).await;
         assert!(steps.lock().unwrap().is_empty());
         assert!(bodies.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sandboxes_run_only_under_the_native_network_mode_they_were_created_in() {
+        let mut native = sandbox_object_for_test("uid", "sandbox-a");
+        native.metadata.annotations = Some(BTreeMap::from([(
+            ANNOTATION_NATIVE_NETWORK.to_string(),
+            "true".to_string(),
+        )]));
+        let mediated = sandbox_object_for_test("uid", "sandbox-b");
+        assert!(check_native_network_mode(&native, true).is_ok());
+        assert!(check_native_network_mode(&mediated, false).is_ok());
+        assert!(
+            check_native_network_mode(&native, false)
+                .unwrap_err()
+                .contains("now off")
+        );
+        assert!(
+            check_native_network_mode(&mediated, true)
+                .unwrap_err()
+                .contains("now on")
+        );
     }
 
     #[test]
@@ -16825,6 +16884,7 @@ mod tests {
             ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION,
             ANNOTATION_SANDBOX_RUNTIME_GENERATION,
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID,
+            ANNOTATION_SANDBOX_RUNTIME_GATEWAY_GENERATION,
             ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID,
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID,
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION,

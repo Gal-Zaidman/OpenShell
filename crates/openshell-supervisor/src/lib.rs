@@ -1238,6 +1238,19 @@ pub async fn run_sandbox_instance(
     };
 
     let vm_policy_identity = selected_backend.vm_policy_identity();
+    let native_network = selected_backend.native_network();
+    if native_network {
+        ocsf_emit!(
+            ConfigStateChangeBuilder::new(ocsf_ctx())
+                .severity(SeverityId::Informational)
+                .status(StatusId::Success)
+                .state(StateId::Enabled, "native_network")
+                .message(
+                    "Native-network mode; an external enforcer mediates workload network traffic",
+                )
+                .build()
+        );
+    }
 
     // Load policy and initialize OPA engine
     let sandbox_name_for_agg = sandbox.clone();
@@ -1722,6 +1735,7 @@ pub async fn run_sandbox_instance(
             endpoint_status_rx,
             endpoint_policy: poll_endpoint_policy,
             supervisor_session_id: supervisor_session_id.clone(),
+            native_network,
         };
 
         tokio::spawn(async move {
@@ -3069,6 +3083,7 @@ async fn load_policy_with_gateway(
         let discovery = image_discovery.unwrap_or_else(discover_image_policy);
         let mut reconciliation_attempts = 0u32;
         let mut rejection_log = StartupRejectionLog::default();
+        let mut activation_hold_logged = false;
         loop {
             if reconciliation_attempts == 5 {
                 return Err(miette::miette!(
@@ -3222,6 +3237,28 @@ async fn load_policy_with_gateway(
                     miette::miette!("Gateway returned no effective policy after enrichment")
                 })?;
                 snapshot = canonical;
+            }
+
+            // A held activation is an ordinary wait: no rejection report, and
+            // it doesn't count toward the attempt limit.
+            if snapshot.activation_pending {
+                if !activation_hold_logged {
+                    ocsf_emit!(
+                        ConfigStateChangeBuilder::new(ocsf_ctx())
+                            .severity(SeverityId::Informational)
+                            .status(StatusId::Success)
+                            .state(StateId::Other, "activation_pending")
+                            .message(format!(
+                                "Gateway is holding workload activation; waiting [reason:{}]",
+                                snapshot.configuration_error
+                            ))
+                            .build()
+                    );
+                    activation_hold_logged = true;
+                }
+                reconciliation_attempts = 0;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
             }
 
             let loaded_policy_revision = Some({
@@ -4444,6 +4481,9 @@ struct PolicyPollLoopContext {
     endpoint_policy: Option<openshell_core::proto::SandboxPolicy>,
     /// Session accepted by `ConnectSupervisor`; `None` suspends endpoint reports.
     supervisor_session_id: tokio::sync::watch::Receiver<Option<String>>,
+    /// A native-network enforcer substitutes credentials, so a provider
+    /// revision installs only once the enforcer accepted it.
+    native_network: bool,
 }
 
 type MiddlewareConnector = Arc<
@@ -5395,6 +5435,8 @@ network_policies:
         source: openshell_core::proto::PolicySource,
     ) -> openshell_core::grpc_client::SettingsPollResult {
         openshell_core::grpc_client::SettingsPollResult {
+            activation_pending: false,
+            enforcer_provider_env_revision: 0,
             service_routes: Vec::new(),
             policy,
             version,
@@ -5590,6 +5632,68 @@ network_policies:
             .await
             .unwrap()
             .expect("matching repair should permit startup");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_waits_without_reporting_while_activation_is_held() {
+        use openshell_core::proto::{ConfigurationAdmissionState, PolicySource};
+        let mut held = settings_poll_result(Some(proto_policy_fixture()), 1, PolicySource::Sandbox);
+        held.configuration_admitted = false;
+        held.activation_pending = true;
+        let (reports, mut reported) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = TestStartupGateway {
+            desired: Arc::new(std::sync::Mutex::new(held)),
+            reports,
+            reject_next_accept: Arc::new(AtomicBool::new(false)),
+            snapshot_error: None,
+            report_error: None,
+            pending_snapshot: false,
+            pending_acceptance: false,
+        };
+        let active_gateway = gateway.clone();
+        let handle = tokio::spawn(async move {
+            load_policy_with_gateway(
+                Some("sandbox-id".into()),
+                Some("sandbox".into()),
+                Some(test_gateway()),
+                None,
+                None,
+                &openshell_extension_core::ExtensionCredentialStore::new(),
+                LocalPolicyIdentity::Required,
+                None,
+                Some(ImagePolicyDiscovery::Missing),
+                &active_gateway,
+            )
+            .await
+        });
+        assert_eq!(
+            reported.recv().await,
+            Some(ConfigurationAdmissionState::Pending)
+        );
+        // Far more passes than the five-attempt limit, with no report.
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        assert!(
+            reported.try_recv().is_err(),
+            "a held activation reports nothing"
+        );
+        assert!(
+            !handle.is_finished(),
+            "a held activation never activates or fails"
+        );
+
+        {
+            let mut desired = gateway.desired.lock().unwrap();
+            desired.activation_pending = false;
+            desired.configuration_admitted = true;
+        }
+        assert_eq!(
+            reported.recv().await,
+            Some(ConfigurationAdmissionState::Accepted)
+        );
+        handle
+            .await
+            .unwrap()
+            .expect("an admitted configuration permits startup");
     }
 
     #[test]
