@@ -851,7 +851,7 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{- $_ := set $kubernetes "sandbox_runtime" $runtimeConfig -}}
 {{/* The chart owns the shared supervisor and the Secret that delivers its token. */}}
 {{- if include "openshell.supervisorEnabled" . -}}
-{{- $_ := set $kubernetes "shared_supervisor" (dict "service_name" (include "openshell.supervisorName" .) "service_namespace" .Release.Namespace "runtime_port" 5500 "token_secret_name" (printf "%s-token" (include "openshell.supervisorName" .))) -}}
+{{- $_ := set $kubernetes "shared_supervisor" (dict "service_name" (include "openshell.supervisorName" .) "service_namespace" .Release.Namespace "runtime_port" 5500 "token_secret_name" (printf "%s-token" (include "openshell.supervisorName" .)) "service_account_name" (include "openshell.supervisorName" .) "require_identity_token" (.Values.supervisor.requireIdentityToken | default false)) -}}
 {{- end -}}
 {{- toYaml $kubernetes -}}
 {{- end }}

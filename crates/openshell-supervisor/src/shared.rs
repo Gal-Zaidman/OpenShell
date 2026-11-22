@@ -39,6 +39,9 @@ fn run_platform(args: crate::Args) -> Result<()> {
     let token_file = args
         .token_file
         .ok_or_else(|| miette::miette!("--token-file is required for --mode=shared"))?;
+    let identity_token_file = args
+        .identity_token_file
+        .ok_or_else(|| miette::miette!("--identity-token-file is required for --mode=shared"))?;
     // `--session-root` keeps its established flag name.
     let instance_root = args
         .session_root
@@ -156,6 +159,7 @@ from sandbox runtimes)",
             endpoint: gateway_endpoint.clone(),
             token_file,
             limits,
+            identity_token_file,
         };
         let metrics =
             openshell_supervisor::metrics::Exporters::start(metrics_bind_address, otlp.as_ref())

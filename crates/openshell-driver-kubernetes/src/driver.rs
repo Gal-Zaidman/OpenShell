@@ -76,7 +76,7 @@ use openshell_sandbox_backend::boundary_protocol::{
     generate_sandbox_tls_material,
 };
 use openshell_supervisor_control::{
-    InstanceSupervision, LaunchError, RecoverableInstance, RecoveryBaseline,
+    HostAccount, InstanceSupervision, LaunchError, RecoverableInstance, RecoveryBaseline,
     RegistrationTraceContext, SandboxInstanceRegistration, SharedSupervision,
 };
 use serde::Deserialize;
@@ -1346,6 +1346,14 @@ impl KubernetesComputeDriver {
             .zip(supervision.clone())
             .map(|(config, supervision)| SharedSupervisor::new(config, supervision));
         if let Some(shared) = &shared_supervisor {
+            shared
+                .supervision()
+                .controller()
+                .require_host_identity(HostAccount {
+                    namespace: shared.config().service_namespace.clone(),
+                    service_account: shared.config().service_account_name.clone(),
+                    identity_required: shared.config().require_identity_token,
+                });
             shared.spawn_token_secret_writer(client.clone(), shutdown_rx.clone());
         }
         if shared_supervisor.is_some() && !config.supervisor_otlp.is_empty() {

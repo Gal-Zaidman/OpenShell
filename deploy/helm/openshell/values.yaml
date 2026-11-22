@@ -80,6 +80,10 @@ supervisor:
     port: 9090
   # -- Additional environment variables for shared supervisors, such as OPENSHELL_OTLP_METRICS_ENDPOINT. Entries can read from a Secret with valueFrom. The chart reserves OPENSHELL_METRICS_PORT and OPENSHELL_METRICS_BIND_ADDRESS.
   extraEnv: []
+  # -- Refuse gateway-topology supervisors that attach without their
+  # pod-bound identity token. Node-topology supervisors always need it. Refer
+  # to the High Availability guide before enabling it on an upgrade.
+  requireIdentityToken: false
   # -- Shared supervisor pool members, used only when gatewayConfig selects
   # supervisor_topology = "gateway". The gateway always coordinates the shared
   # supervisor as a high-availability pool: when a member fails or leaves,
