@@ -1118,6 +1118,7 @@ fn status_message(host: &SharedHost, applied_revision: u64) -> HostMessage {
                 .iter()
                 .map(SandboxInstanceStatusReport::to_proto)
                 .collect(),
+            enforced_shards: None,
         })),
     }
 }

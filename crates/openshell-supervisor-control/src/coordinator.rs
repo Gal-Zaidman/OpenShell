@@ -268,7 +268,7 @@ impl SharedSupervision {
             return Err(LaunchError::Unplaced(error));
         }
         let route = assignment.route.clone();
-        self.controller.assign(assignment).map_err(|error| {
+        self.controller.assign(assignment, member).map_err(|error| {
             // A refused instance must not stay desired durably.
             self.controller.unassign(&route);
             LaunchError::Refused(error)
