@@ -68,7 +68,10 @@ re-implementing the control contracts.
   sessions live in their own map, are never redirected, and supersede only
   enforcer sessions of the same member ID. A snapshot is sent only once a view
   was listed after the stream attached, so a view older than the stream never
-  clears a generation another replica just published.
+  clears a generation another replica just published. An enforcer that
+  declares `enforced_shards` in its status receives only the instances whose
+  pinned node hashes into those shards, and its session alone is resent a
+  snapshot when the declaration changes.
 - `pool_timing`: the timing contract between pool hosts and the gateway: the
   15 s membership TTL, the 2 s record refresh, 1 s heartbeats, host silence
   detection and bounded reconnect attempts, and `reconnect_budget`, the worst

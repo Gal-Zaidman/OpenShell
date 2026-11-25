@@ -3244,6 +3244,7 @@ impl SupervisorPool {
                         openshell_supervisor_control::DesiredInstance {
                             sandbox_id: record.payload.sandbox_id.clone(),
                             generation: record.payload.generation.clone(),
+                            node: record.payload.member_id.clone(),
                         },
                     )
                 })
@@ -4101,6 +4102,15 @@ mod tests {
                 .unwrap()
                 .payload
                 .member_id
+                .as_deref(),
+            Some("m2")
+        );
+        // Every replica's view takes the pin as the instance's node.
+        let other = fixture.replica("gw-b");
+        other.reconcile_once().await.unwrap();
+        assert_eq!(
+            other.controller.pool_view().unwrap().desired["rt-route-p000"]
+                .node
                 .as_deref(),
             Some("m2")
         );

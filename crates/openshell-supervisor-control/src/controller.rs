@@ -191,6 +191,9 @@ impl InstanceOwner {
 pub struct DesiredInstance {
     pub sandbox_id: String,
     pub generation: String,
+    /// The node the instance is pinned to; an enforcer that declared shards
+    /// is sent it only when the node is in one.
+    pub node: Option<String>,
 }
 
 impl DesiredInstance {
@@ -198,6 +201,7 @@ impl DesiredInstance {
         Self {
             sandbox_id: assignment.sandbox_id.clone(),
             generation: assignment.generation.clone(),
+            node: None,
         }
     }
 }
@@ -670,8 +674,13 @@ impl SupervisorHostController {
     /// Assign one instance, served at once and kept over views listed
     /// before it; its durable record makes it desired on every gateway
     /// replica. Refused beyond the pool's capacity, so the caller fails its
-    /// create before anything runs.
-    pub fn assign(&self, assignment: SandboxInstanceAssignment) -> Result<(), AssignmentError> {
+    /// create before anything runs. `node` is the node the launch is pinned
+    /// to, if any.
+    pub fn assign(
+        &self,
+        assignment: SandboxInstanceAssignment,
+        node: Option<&str>,
+    ) -> Result<(), AssignmentError> {
         let max_pool_instances = self.max_pool_instances();
         let mut desired = lock(&self.inner.desired);
         // A delayed preparation response must not undo a claim already seen
@@ -694,9 +703,13 @@ impl SupervisorHostController {
             pool.launched
                 .insert(assignment.route.clone(), tokio::time::Instant::now());
             pool.withdrawals.remove(&assignment.route);
-            pool.view
-                .desired
-                .insert(assignment.route.clone(), DesiredInstance::of(&assignment));
+            pool.view.desired.insert(
+                assignment.route.clone(),
+                DesiredInstance {
+                    node: node.map(str::to_string),
+                    ..DesiredInstance::of(&assignment)
+                },
+            );
         }
         let next = desired.revision + 1;
         desired.stopping.remove(&assignment.route);
@@ -771,8 +784,18 @@ impl SupervisorHostController {
             .retain(|_, launched_at| *launched_at >= listed_at);
         for route in pool.launched.keys() {
             if let Some(assigned) = desired.assignments.get(route) {
-                view.desired
-                    .insert(route.clone(), DesiredInstance::of(&assigned.assignment));
+                let node = pool
+                    .view
+                    .desired
+                    .get(route)
+                    .and_then(|instance| instance.node.clone());
+                view.desired.insert(
+                    route.clone(),
+                    DesiredInstance {
+                        node,
+                        ..DesiredInstance::of(&assigned.assignment)
+                    },
+                );
                 view.assignments
                     .entry(route.clone())
                     .or_insert_with(|| assigned.assignment.clone());
@@ -1296,10 +1319,11 @@ impl SupervisorHostController {
         }
     }
 
-    /// Record a report from session `id`. Reports from other sessions, acks
-    /// of revisions never sent on this session, regressing acks, and
-    /// oversized reports are dropped.
-    fn record_status(&self, id: u64, status: HostStatus) -> Result<(), &'static str> {
+    /// Record a report from session `id`, returning whether an enforcer
+    /// changed the shards it declared. Reports from other sessions, acks of
+    /// revisions never sent on this session, regressing acks, and oversized
+    /// reports are dropped.
+    fn record_status(&self, id: u64, mut status: HostStatus) -> Result<bool, &'static str> {
         let max_reported_instances = self.pool_limits().max_reported_instances();
         let mut observed = lock(&self.inner.observed);
         let Some(session) = observed.session_mut(id) else {
@@ -1328,6 +1352,18 @@ impl SupervisorHostController {
                 .status
                 .as_ref()
                 .is_some_and(|previous| previous.leaving);
+        // The order and repeats of declared shards mean nothing, so neither
+        // counts as a change.
+        if let Some(shards) = status.enforced_shards.as_mut() {
+            shards.ids.sort_unstable();
+            shards.ids.dedup();
+        }
+        let declared = session.identity.role == HostRole::Enforcer
+            && session
+                .status
+                .as_ref()
+                .and_then(|previous| previous.enforced_shards.as_ref())
+                != status.enforced_shards.as_ref();
         session.status = Some(status);
         drop(observed);
         if leaving {
@@ -1336,7 +1372,7 @@ impl SupervisorHostController {
             let mut desired = lock(&self.inner.desired);
             self.bump(&mut desired);
         }
-        Ok(())
+        Ok(declared)
     }
 
     /// Where `route` is supervised: the runtime listener of the live member
@@ -1551,8 +1587,14 @@ impl SupervisorHostController {
                 message = inbound.next() => match message {
                     Some(Ok(HostMessage { payload: Some(host_message::Payload::Status(status)) })) => {
                         last_heard = tokio::time::Instant::now();
-                        if let Err(reason) = self.record_status(session_id, status) {
-                            tracing::warn!(session = session_id, reason, "dropped supervisor host status report");
+                        match self.record_status(session_id, status) {
+                            // Only this session's snapshot follows its
+                            // declaration; every revision is at least 1.
+                            Ok(true) => processed_revision = 0,
+                            Ok(false) => {}
+                            Err(reason) => {
+                                tracing::warn!(session = session_id, reason, "dropped supervisor host status report");
+                            }
                         }
                     }
                     Some(Ok(HostMessage { payload: Some(host_message::Payload::Heartbeat(_)) })) => {
@@ -1605,7 +1647,8 @@ impl SupervisorHostController {
 /// stream attached. An earlier view, as another replica's could be, may lack
 /// a generation just published elsewhere, and the enforcer would clear it.
 /// A launch is published before it is assigned, and records are listed after
-/// `listed_at` is taken, so a later listing includes it.
+/// `listed_at` is taken, so a later listing includes it. An enforcer that
+/// declared shards is sent only the instances on nodes of those shards.
 fn enforcer_snapshot(
     revision: u64,
     pool: &Pool,
@@ -1617,12 +1660,32 @@ fn enforcer_snapshot(
     {
         return None;
     }
+    let declared = session
+        .status
+        .as_ref()
+        .and_then(|status| status.enforced_shards.as_ref())
+        .map(|shards| {
+            (
+                shards.count,
+                shards.ids.iter().copied().collect::<BTreeSet<_>>(),
+            )
+        });
+    let enforced = |instance: &DesiredInstance| {
+        declared.as_ref().is_none_or(|(count, ids)| {
+            instance
+                .node
+                .as_deref()
+                .and_then(|node| shard_of(node, *count))
+                .is_some_and(|shard| ids.contains(&shard))
+        })
+    };
     Some(AssignmentSnapshot {
         revision,
         instances: pool
             .view
             .desired
             .values()
+            .filter(|instance| enforced(instance))
             .map(|instance| SandboxInstanceAssignment {
                 sandbox_id: instance.sandbox_id.clone(),
                 generation: instance.generation.clone(),
@@ -1632,6 +1695,15 @@ fn enforcer_snapshot(
         pool: false,
         ..AssignmentSnapshot::default()
     })
+}
+
+/// The enforcer shard of `node`: FNV-1a 32 of its name, modulo `count`. Part
+/// of the contract with enforcers; `None` for no shards.
+fn shard_of(node: &str, count: u32) -> Option<u32> {
+    let hash = node.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    hash.checked_rem(count)
 }
 
 /// A hello carries an enforcer section exactly when an enforcer token opened
@@ -1750,6 +1822,7 @@ fn credential_remaining(expires_at: i64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::EnforcedShards;
 
     fn assignment(route: &str, material: &[u8]) -> SandboxInstanceAssignment {
         SandboxInstanceAssignment {
@@ -1777,6 +1850,17 @@ mod tests {
                     error: String::new(),
                 })
                 .collect(),
+            enforced_shards: None,
+        }
+    }
+
+    fn declared(applied_revision: u64, count: u32, ids: &[u32]) -> HostStatus {
+        HostStatus {
+            enforced_shards: Some(EnforcedShards {
+                count,
+                ids: ids.to_vec(),
+            }),
+            ..status(applied_revision, &[])
         }
     }
 
@@ -1787,20 +1871,20 @@ mod tests {
         assert_eq!(controller.max_pool_instances(), 32);
         for index in 0..32 {
             controller
-                .assign(assignment(&format!("rt-{index}"), b"x"))
+                .assign(assignment(&format!("rt-{index}"), b"x"), None)
                 .unwrap();
         }
         assert_eq!(
-            controller.assign(assignment("rt-one-too-many", b"x")),
+            controller.assign(assignment("rt-one-too-many", b"x"), None),
             Err(AssignmentError::Capacity)
         );
         // Assigning a route again is not a new instance.
-        assert_eq!(controller.assign(assignment("rt-0", b"x")), Ok(()));
+        assert_eq!(controller.assign(assignment("rt-0", b"x"), None), Ok(()));
         // Another live gateway replica adds its members' capacity.
         controller.set_gateway_replicas(2);
         assert_eq!(controller.max_pool_instances(), 64);
         assert_eq!(
-            controller.assign(assignment("rt-one-too-many", b"x")),
+            controller.assign(assignment("rt-one-too-many", b"x"), None),
             Ok(())
         );
     }
@@ -1854,7 +1938,7 @@ mod tests {
 
         // A newer instance of the process is pending until its member
         // reconciles past it; a route without an owner has no verdict.
-        controller.assign(assignment("rt-b", b"b")).unwrap();
+        controller.assign(assignment("rt-b", b"b"), None).unwrap();
         controller.place_owner("rt-b", owner("m1", "boot-1", 1));
         assert_eq!(controller.observed("rt-b"), ObservedInstance::Pending);
         assert_eq!(controller.observed("rt-unknown"), ObservedInstance::NoHost);
@@ -2078,7 +2162,7 @@ mod tests {
         assert!(snapshot.recovery_timeout.is_none());
 
         // Launches and withdrawals here reach the enforcer at once.
-        controller.assign(assignment("rt-b", b"b")).unwrap();
+        controller.assign(assignment("rt-b", b"b"), None).unwrap();
         assert_eq!(controller.snapshot(enforcer).unwrap().instances.len(), 2);
         controller.unassign("rt-a");
         let snapshot = controller.snapshot(enforcer).unwrap();
@@ -2106,6 +2190,222 @@ mod tests {
         assert!(!changes.has_changed().unwrap());
     }
 
+    fn sandbox_ids(snapshot: &AssignmentSnapshot) -> Vec<&str> {
+        snapshot
+            .instances
+            .iter()
+            .map(|instance| instance.sandbox_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn enforcers_get_the_instances_of_the_shards_they_declare() {
+        let controller = SupervisorHostController::new();
+        let (enforcer, _) = controller
+            .begin_session(
+                enforcer_identity(),
+                &enforcer_hello("enforcer-0", "boot-1", 1),
+            )
+            .unwrap();
+        let (member, _) = controller
+            .begin_session(identity(), &member_hello("m1", "p1", 1))
+            .unwrap();
+        // With 4 shards, node-a is in shard 3, node-b in 2, node-c in 1.
+        let mut view = loaded_view(
+            vec![member_view("m1", "p1")],
+            [
+                ("rt-a", owner("m1", "p1", 1)),
+                ("rt-b", owner("m1", "p1", 1)),
+                ("rt-x", owner("m1", "p1", 1)),
+            ],
+        );
+        for (route, node) in [("rt-a", "node-a"), ("rt-b", "node-b")] {
+            view.desired.get_mut(route).unwrap().node = Some(node.to_string());
+        }
+        controller.update_pool(view.clone(), tokio::time::Instant::now());
+        let snapshot = controller.snapshot(enforcer).unwrap();
+        assert_eq!(
+            sandbox_ids(&snapshot),
+            ["sandbox-rt-a", "sandbox-rt-b", "sandbox-rt-x"],
+            "an enforcer that declared nothing gets every instance"
+        );
+        controller.record_sent(enforcer, snapshot.revision);
+
+        assert_eq!(
+            controller.record_status(enforcer, declared(0, 4, &[3])),
+            Ok(true)
+        );
+        assert_eq!(
+            sandbox_ids(&controller.snapshot(enforcer).unwrap()),
+            ["sandbox-rt-a"],
+            "an instance without a node is in no shard"
+        );
+        assert_eq!(
+            controller.record_status(enforcer, declared(snapshot.revision, 4, &[3])),
+            Ok(false),
+            "an ack with the same declaration changes nothing"
+        );
+        assert_eq!(
+            controller.record_status(enforcer, declared(snapshot.revision, 4, &[2, 3])),
+            Ok(true)
+        );
+        assert_eq!(
+            controller.record_status(enforcer, declared(snapshot.revision, 4, &[3, 2, 3])),
+            Ok(false),
+            "a reordered or repeated declaration of the same shards changes nothing"
+        );
+        assert_eq!(
+            sandbox_ids(&controller.snapshot(enforcer).unwrap()),
+            ["sandbox-rt-a", "sandbox-rt-b"]
+        );
+        assert_eq!(
+            controller.record_status(enforcer, declared(snapshot.revision, 4, &[])),
+            Ok(true)
+        );
+        assert!(controller.snapshot(enforcer).unwrap().instances.is_empty());
+        assert_eq!(
+            controller.record_status(enforcer, declared(snapshot.revision, 0, &[0])),
+            Ok(true)
+        );
+        assert!(
+            controller.snapshot(enforcer).unwrap().instances.is_empty(),
+            "no shards match nothing"
+        );
+        assert_eq!(
+            controller.record_status(enforcer, declared(snapshot.revision, 4, &[1])),
+            Ok(true)
+        );
+
+        // A launch here carries its node, and keeps it over views listed
+        // before it.
+        let before_launch = tokio::time::Instant::now();
+        controller
+            .assign(assignment("rt-c", b"c"), Some("node-c"))
+            .unwrap();
+        assert_eq!(
+            sandbox_ids(&controller.snapshot(enforcer).unwrap()),
+            ["sandbox-rt-c"]
+        );
+        controller.update_pool(view, before_launch);
+        assert_eq!(
+            sandbox_ids(&controller.snapshot(enforcer).unwrap()),
+            ["sandbox-rt-c"]
+        );
+
+        // Enforcer reports still carry no instances, and a member's
+        // declaration is ignored.
+        assert!(
+            controller
+                .record_status(
+                    enforcer,
+                    HostStatus {
+                        enforced_shards: Some(EnforcedShards {
+                            count: 4,
+                            ids: vec![1]
+                        }),
+                        ..status(snapshot.revision, &["rt-c"])
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(
+            controller.record_status(member, declared(0, 4, &[1])),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_reconnected_enforcer_is_undeclared_until_it_reports() {
+        let controller = SupervisorHostController::new();
+        let mut view = loaded_view(
+            vec![member_view("m1", "p1")],
+            [
+                ("rt-a", owner("m1", "p1", 1)),
+                ("rt-b", owner("m1", "p1", 1)),
+            ],
+        );
+        view.desired.get_mut("rt-a").unwrap().node = Some("node-a".to_string());
+        let (first, _) = controller
+            .begin_session(
+                enforcer_identity(),
+                &enforcer_hello("enforcer-0", "boot-1", 1),
+            )
+            .unwrap();
+        controller
+            .record_status(first, declared(0, 4, &[3]))
+            .unwrap();
+        let (second, _) = controller
+            .begin_session(
+                enforcer_identity(),
+                &enforcer_hello("enforcer-0", "boot-1", 2),
+            )
+            .unwrap();
+        controller.update_pool(view, tokio::time::Instant::now());
+        assert_eq!(controller.snapshot(second).unwrap().instances.len(), 2);
+        controller
+            .record_status(second, declared(0, 4, &[3]))
+            .unwrap();
+        assert_eq!(
+            sandbox_ids(&controller.snapshot(second).unwrap()),
+            ["sandbox-rt-a"]
+        );
+    }
+
+    #[test]
+    fn shard_of_matches_the_enforcer_hash() {
+        for (node, count, shard) in [
+            ("node-a", 1, 0),
+            ("node-a", 4, 3),
+            ("node-a", 64, 19),
+            ("node-a", 1000, 867),
+            ("node-b", 64, 38),
+            ("node-c", 64, 57),
+            ("worker-17", 1000, 134),
+            ("host-0001.example.internal", 64, 40),
+            ("", 64, 5),
+        ] {
+            assert_eq!(shard_of(node, count), Some(shard), "{node} of {count}");
+        }
+        assert_eq!(shard_of("node-a", 0), None);
+    }
+
+    #[test]
+    fn a_full_enforcer_snapshot_fits_the_enforcer_receive_limit() {
+        use prost::Message as _;
+        const INSTANCES: usize = 131_072;
+        const ENFORCER_RECEIVE_LIMIT: usize = 16 << 20;
+        let controller = SupervisorHostController::new();
+        let (enforcer, _) = controller
+            .begin_session(
+                enforcer_identity(),
+                &enforcer_hello("enforcer-0", "boot-1", 1),
+            )
+            .unwrap();
+        let view = PoolView {
+            desired: (0..INSTANCES)
+                .map(|index| {
+                    (
+                        format!("rt-{index}"),
+                        DesiredInstance {
+                            sandbox_id: format!("{index:08x}-0000-4000-8000-000000000000"),
+                            generation: "g".repeat(64),
+                            node: Some(format!("node-{index}")),
+                        },
+                    )
+                })
+                .collect(),
+            ..PoolView::default()
+        };
+        controller.update_pool(view, tokio::time::Instant::now());
+        let snapshot = controller.snapshot(enforcer).unwrap();
+        assert_eq!(snapshot.instances.len(), INSTANCES);
+        let encoded = HostGatewayMessage {
+            payload: Some(host_gateway_message::Payload::Assignments(snapshot)),
+        }
+        .encoded_len();
+        assert!(encoded < ENFORCER_RECEIVE_LIMIT, "{encoded} bytes");
+    }
+
     #[test]
     fn membership_changes_follow_member_streams_and_leaving() {
         let controller = SupervisorHostController::new();
@@ -2129,6 +2429,7 @@ mod tests {
             applied_revision: 0,
             instances: Vec::new(),
             leaving,
+            enforced_shards: None,
         };
         controller.record_status(second, status(false)).unwrap();
         assert!(!changes.has_changed().unwrap(), "an ordinary report");
@@ -2158,6 +2459,7 @@ mod tests {
                 DesiredInstance {
                     sandbox_id: route.clone(),
                     generation: "generation".to_string(),
+                    node: None,
                 },
             );
             view.owners.insert(route, owner("m-2", "p2", 1));
@@ -2327,10 +2629,12 @@ mod tests {
             supervision.supervision("rt-a", "sandbox-rt-a"),
             crate::InstanceSupervision::Degraded
         );
-        controller.assign(assignment("rt-a", b"claimed")).unwrap();
+        controller
+            .assign(assignment("rt-a", b"claimed"), None)
+            .unwrap();
         assert_eq!(controller.observed("rt-a"), ObservedInstance::Pending);
         assert!(!supervision.prepared_connection_ready("rt-a"));
-        controller.assign(prepared).unwrap();
+        controller.assign(prepared, None).unwrap();
         assert!(!controller.assignment("rt-a").unwrap().prepared);
         let revision = controller.snapshot(session).unwrap().revision;
         controller.record_sent(session, revision);
@@ -2534,7 +2838,7 @@ mod tests {
         // view must not release the new instance.
         let listed_before_launch = tokio::time::Instant::now();
         controller.place_owner("rt-b", owner("m1", "p1", 1));
-        controller.assign(assignment("rt-b", b"b")).unwrap();
+        controller.assign(assignment("rt-b", b"b"), None).unwrap();
         controller.update_pool(view(&["rt-a"], &["rt-a"]), listed_before_launch);
         assert_eq!(routes(&controller.snapshot(one).unwrap()), ["rt-a", "rt-b"]);
         controller.update_pool(

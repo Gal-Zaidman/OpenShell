@@ -155,7 +155,9 @@ message AssignmentSnapshot {
   repeated SandboxInstanceAssignment instances = 2;
   // The host is a pool member: release omitted instances instead of
   // stopping them, and stop only the routes listed in `stop_routes`. False
-  // for an enforcer, which clears the enforcement of omitted instances.
+  // for an enforcer, which clears the enforcement of omitted instances. An
+  // enforcer that declared `enforced_shards` receives only the instances
+  // pinned to nodes of those shards; an unpinned instance is in none.
   bool pool = 3;
   // Pool hosts only: routes whose sandbox is stopping or deleted; the host
   // stops their workloads if it still hosts them.
@@ -247,6 +249,20 @@ message HostStatus {
   // A pool host is shutting down: the gateway moves its instances to other
   // members at once. Its workloads keep running.
   bool leaving = 3;
+  // Enforcers only: the shards this replica holds, on every status; each
+  // status replaces the previous declaration. Unset, the enforcer receives
+  // every instance.
+  EnforcedShards enforced_shards = 4;
+}
+
+// The node shards an enforcer replica holds. A node's shard is the FNV-1a
+// 32-bit hash of its name's UTF-8 bytes, modulo count; the gateway takes an
+// instance's node from the pool member its launch is pinned to.
+message EnforcedShards {
+  // The number of shards nodes hash into; 0 matches no node.
+  uint32 count = 1;
+  // In any order; repeats are ignored.
+  repeated uint32 ids = 2;
 }
 
 // Lifecycle phase of a hosted sandbox instance.

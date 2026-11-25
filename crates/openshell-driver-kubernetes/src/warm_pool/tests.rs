@@ -1279,6 +1279,7 @@ fn mark_prepared_ready(driver: &KubernetesComputeDriver, prepared: &[WarmRuntime
             openshell_supervisor_control::DesiredInstance {
                 sandbox_id: assignment.sandbox_id.clone(),
                 generation: assignment.generation.clone(),
+                node: None,
             },
         );
         view.assignments.insert(route.clone(), assignment);
