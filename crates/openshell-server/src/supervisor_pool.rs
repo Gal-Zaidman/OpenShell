@@ -260,6 +260,10 @@ struct AssignmentPayload {
     /// The pinned member, as [`PlacementRequest::member`] describes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     member_id: Option<String>,
+    /// The node the instance's workload runs on. Node-topology records
+    /// written without it are on their pinned member, which is the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1554,8 +1558,9 @@ impl SupervisorPool {
         &self,
         assignment: &SandboxInstanceAssignment,
         member: Option<&str>,
+        node: Option<&str>,
     ) -> Result<AssignmentRecord, String> {
-        self.record_assignment_as(assignment, RecordPhase::Published, member)
+        self.record_assignment_as(assignment, RecordPhase::Published, member, node)
             .await
             .map(|recording| recording.record)
     }
@@ -1566,20 +1571,23 @@ impl SupervisorPool {
         &self,
         assignment: &SandboxInstanceAssignment,
         member: Option<&str>,
+        node: Option<&str>,
     ) -> Result<Recording, String> {
-        self.record_assignment_as(assignment, RecordPhase::Admitting, member)
+        self.record_assignment_as(assignment, RecordPhase::Admitting, member, node)
             .await
     }
 
     /// [`Self::record_assignment`], publishing the record as `phase`
     /// ([`RecordPhase::Published`] or [`RecordPhase::Admitting`]). An
     /// admitting record keeps its material candidate, which this recording
-    /// reports; a published one releases it.
+    /// reports; a published one releases it. `member` pins the instance to
+    /// that pool member; `node` is where its workload runs.
     async fn record_assignment_as(
         &self,
         assignment: &SandboxInstanceAssignment,
         phase: RecordPhase,
         member: Option<&str>,
+        node: Option<&str>,
     ) -> Result<Recording, String> {
         let read = |error: PersistenceError| format!("read supervisor pool instance: {error}");
         let existing = |record: AssignmentRecord| match record.payload.phase {
@@ -1617,6 +1625,7 @@ impl SupervisorPool {
             writer: Uuid::new_v4().to_string(),
             material_handle: Vec::new(),
             member_id: member.map(str::to_string),
+            node: node.map(str::to_string),
         };
         let id = assignment_object_id(&payload.route, &payload.writer);
         let encode = |payload: &AssignmentPayload| {
@@ -2013,7 +2022,9 @@ impl SupervisorPool {
         if targets.is_empty() {
             return Err(no_room());
         }
-        let recording = self.record_admitting(assignment, pinned).await?;
+        let recording = self
+            .record_admitting(assignment, pinned, request.node.as_deref())
+            .await?;
         let admitting =
             (recording.record.payload.phase == RecordPhase::Admitting).then_some(&recording.record);
         let mut placed = None;
@@ -2933,7 +2944,11 @@ impl SupervisorPool {
                         openshell_supervisor_control::DesiredInstance {
                             sandbox_id: record.payload.sandbox_id.clone(),
                             generation: record.payload.generation.clone(),
-                            node: record.payload.member_id.clone(),
+                            node: record
+                                .payload
+                                .node
+                                .clone()
+                                .or_else(|| record.payload.member_id.clone()),
                         },
                     )
                 })
@@ -3102,10 +3117,11 @@ impl InstancePlacement for PoolPlacement {
         &self,
         assignment: SandboxInstanceAssignment,
         member: Option<String>,
+        node: Option<String>,
     ) -> PlacementFuture {
         let pool = self.0.clone();
         Box::pin(detached(async move {
-            pool.record_assignment(&assignment, member.as_deref())
+            pool.record_assignment(&assignment, member.as_deref(), node.as_deref())
                 .await
                 .map(drop)
         }))
@@ -3349,6 +3365,7 @@ mod tests {
                 writer: Uuid::new_v4().to_string(),
                 material_handle: b"handle".to_vec(),
                 member_id: None,
+                node: None,
             };
             self.store
                 .put_if(
@@ -3475,6 +3492,7 @@ mod tests {
             assignment: assignment(route, sandbox_id, generation),
             auth_epoch: 1,
             member: None,
+            node: None,
         }
     }
 
@@ -3533,6 +3551,31 @@ mod tests {
         assert!(
             refused.contains("no shared supervisor replica is attached"),
             "{refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpinned_launches_keep_their_workloads_node() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Ready)
+            .await;
+        fixture
+            .replica("gw-a")
+            .place_launch(PlacementRequest {
+                node: Some("node-a".to_string()),
+                ..launch("rt-route-a000", "sandbox-a", "generation-1")
+            })
+            .await
+            .unwrap();
+        let other = fixture.replica("gw-b");
+        other.reconcile_once().await.unwrap();
+        assert_eq!(
+            other.controller.pool_view().unwrap().desired["rt-route-a000"]
+                .node
+                .as_deref(),
+            Some("node-a")
         );
     }
 
@@ -3843,7 +3886,7 @@ mod tests {
             // recorded owners.
             ("rt-route-b000", "sandbox-b"),
         ] {
-            pool.record_assignment(&assignment(route, sandbox, "generation-1"), None)
+            pool.record_assignment(&assignment(route, sandbox, "generation-1"), None, None)
                 .await
                 .unwrap();
         }
@@ -3932,7 +3975,7 @@ mod tests {
             ("rt-route-c000", "sandbox-c"),
             ("rt-route-d000", "sandbox-d"),
         ] {
-            pool.record_assignment(&assignment(route, sandbox, "generation-1"), None)
+            pool.record_assignment(&assignment(route, sandbox, "generation-1"), None, None)
                 .await
                 .unwrap();
         }
@@ -4089,12 +4132,16 @@ mod tests {
 
         // Recording the generation again keeps the first record and material;
         // another generation on its route is refused.
-        other.record_assignment(&launched, None).await.unwrap();
+        other
+            .record_assignment(&launched, None, None)
+            .await
+            .unwrap();
         assert_eq!(fixture.credentials.stored_credential_count(), Some(1));
         assert!(
             other
                 .record_assignment(
                     &assignment("rt-route-a000", "sandbox-a", "generation-2"),
+                    None,
                     None
                 )
                 .await
@@ -4127,8 +4174,8 @@ mod tests {
         let (first, second) = (fixture.replica("gw-a"), fixture.replica("gw-b"));
         let instance = assignment("rt-route-a000", "sandbox-a", "generation-1");
         let results: [_; 2] = tokio::join!(
-            first.record_assignment(&instance, None),
-            second.record_assignment(&instance, None)
+            first.record_assignment(&instance, None, None),
+            second.record_assignment(&instance, None, None)
         )
         .into();
         // One recording reserves the route and publishes; the other finds the
@@ -4163,7 +4210,7 @@ mod tests {
         let (staged, publish) = pool.pause_next_recording_after_staging();
         let recording = {
             let (pool, instance) = (pool.clone(), instance.clone());
-            tokio::spawn(async move { pool.record_assignment(&instance, None).await })
+            tokio::spawn(async move { pool.record_assignment(&instance, None, None).await })
         };
         staged.await.unwrap();
         // The instance is withdrawn while it is being recorded: removing its
@@ -4198,7 +4245,7 @@ mod tests {
         let (staged, publish) = pool.pause_next_recording_after_staging();
         let recording = {
             let (pool, instance) = (pool.clone(), instance.clone());
-            tokio::spawn(async move { pool.record_assignment(&instance, None).await })
+            tokio::spawn(async move { pool.record_assignment(&instance, None, None).await })
         };
         staged.await.unwrap();
         // Staged and unpublished: material stored, candidate written, the
@@ -4258,7 +4305,7 @@ mod tests {
         let (staged, publish) = pool.pause_next_recording_after_staging();
         let recording = {
             let (pool, instance) = (pool.clone(), instance.clone());
-            tokio::spawn(async move { pool.record_assignment(&instance, None).await })
+            tokio::spawn(async move { pool.record_assignment(&instance, None, None).await })
         };
         staged.await.unwrap();
         // The recording outlives its reservation's grace: a pass fences it and
@@ -4274,7 +4321,7 @@ mod tests {
         assert!(fixture.instance("rt-route-a000").await.is_none());
         assert_eq!(fixture.credentials.stored_credential_count(), Some(0));
         // The route can be recorded again.
-        let record = pool.record_assignment(&instance, None).await.unwrap();
+        let record = pool.record_assignment(&instance, None, None).await.unwrap();
         assert_eq!(
             pool.load_material(&record.payload).await.unwrap(),
             instance.launch_material
@@ -4292,7 +4339,7 @@ mod tests {
             let (staged, publish) = pool.pause_next_recording_after_staging();
             let instance = instance.clone();
             let recording =
-                tokio::spawn(async move { pool.record_assignment(&instance, None).await });
+                tokio::spawn(async move { pool.record_assignment(&instance, None, None).await });
             (staged, publish, recording)
         };
         // The first recording stalls after staging and is fenced; its

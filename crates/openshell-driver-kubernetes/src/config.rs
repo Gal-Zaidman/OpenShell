@@ -744,13 +744,12 @@ impl KubernetesComputeConfig {
         let Some(enforcer) = &self.external_enforcer else {
             return Ok(());
         };
-        // Only the node topology puts a supervisor beside each workload; the
-        // external enforcer admits no inbound connections to the workload.
+        // Native-network workloads dial a shared supervisor; there is no
+        // dedicated supervisor Pod to reach them.
         let shared = self
             .shared_supervisor
             .as_ref()
-            .filter(|_| self.supervisor_topology == Some(SupervisorTopology::Node))
-            .ok_or("external_enforcer requires supervisor_topology=node")?;
+            .ok_or("external_enforcer requires supervisor_topology=gateway or node")?;
         enforcer.validate(shared)?;
         // App endpoints require the advertised runtime address to be the Pod
         // IP, which the supervisor network attachment replaces.
@@ -1708,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn external_enforcer_parses_and_requires_the_node_topology() {
+    fn external_enforcer_parses_and_requires_a_shared_supervisor() {
         let config = external_enforcer_config("");
         config.validate_configuration().unwrap();
         let enforcer = config.external_enforcer().unwrap();
@@ -1750,15 +1749,17 @@ mod tests {
 
         let mut gateway = config.clone();
         gateway.supervisor_topology = Some(SupervisorTopology::Gateway);
-        let error = gateway.validate_configuration().unwrap_err();
-        assert!(error.contains("supervisor_topology=node"), "{error}");
+        gateway.validate_configuration().unwrap();
         let dedicated = KubernetesComputeConfig {
             supervisor_topology: None,
             shared_supervisor: None,
             ..config.clone()
         };
         let error = dedicated.validate_configuration().unwrap_err();
-        assert!(error.contains("supervisor_topology=node"), "{error}");
+        assert!(
+            error.contains("supervisor_topology=gateway or node"),
+            "{error}"
+        );
 
         let mut app_listener = without_supervisor_network;
         app_listener.sandbox_runtime.app_listener.tls_secret_name = "app-tls".into();

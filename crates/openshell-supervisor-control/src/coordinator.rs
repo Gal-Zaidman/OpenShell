@@ -70,6 +70,8 @@ pub struct PlacementRequest {
     /// The only pool member that may supervise the instance, at launch and
     /// on every takeover; `None` lets the pool choose.
     pub member: Option<String>,
+    /// The node the instance's workload runs on, when known.
+    pub node: Option<String>,
 }
 
 impl std::fmt::Debug for PlacementRequest {
@@ -81,6 +83,7 @@ impl std::fmt::Debug for PlacementRequest {
             .field("generation", &self.assignment.generation)
             .field("auth_epoch", &self.auth_epoch)
             .field("member", &self.member)
+            .field("node", &self.node)
             .finish_non_exhaustive()
     }
 }
@@ -109,11 +112,12 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
     /// Durably record an instance a driver recovery found without a record,
     /// such as one launched before the host became a pool; the pool places
     /// it, fencing whichever process may supervise it, on `member` only when
-    /// one is given.
+    /// one is given, and records the `node` its workload runs on.
     fn record_recovered(
         &self,
         assignment: crate::proto::SandboxInstanceAssignment,
         member: Option<String>,
+        node: Option<String>,
     ) -> PlacementFuture;
 }
 
@@ -135,6 +139,8 @@ pub struct RecoverableInstance<R> {
     pub sandbox_id: String,
     /// The pool member the instance was launched on, when it is pinned.
     pub member: Option<String>,
+    /// The node its workload runs on, when recorded.
+    pub node: Option<String>,
     pub record: R,
 }
 
@@ -226,12 +232,14 @@ impl SharedSupervision {
     /// launch fails as [`LaunchError::Unplaced`], and beyond the pool's
     /// capacity as [`LaunchError::Refused`], so the caller fails its create
     /// before the workload runs. `member` pins the instance, as
-    /// [`PlacementRequest::member`] describes. An identical assignment
-    /// changes nothing.
+    /// [`PlacementRequest::member`] describes. `node` is the node the
+    /// workload runs on, which enforcers' shards select by. An identical
+    /// assignment changes nothing.
     pub async fn launch<E, F>(
         &self,
         registration: &SandboxInstanceRegistration,
         member: Option<&str>,
+        node: Option<&str>,
         persist: impl FnOnce(Vec<u8>) -> F + Send,
     ) -> Result<(), LaunchError<E>>
     where
@@ -256,6 +264,7 @@ impl SharedSupervision {
                 assignment: assignment.clone(),
                 auth_epoch: registration.auth.auth_epoch.get(),
                 member: member.map(str::to_string),
+                node: node.map(str::to_string),
             })
             .await
         {
@@ -268,7 +277,7 @@ impl SharedSupervision {
             return Err(LaunchError::Unplaced(error));
         }
         let route = assignment.route.clone();
-        self.controller.assign(assignment, member).map_err(|error| {
+        self.controller.assign(assignment, node).map_err(|error| {
             // A refused instance must not stay desired durably.
             self.controller.unassign(&route);
             LaunchError::Refused(error)
@@ -360,7 +369,11 @@ impl SharedSupervision {
             let recorded = match assignment {
                 Ok(assignment) => {
                     placement
-                        .record_recovered(assignment, candidate.member.clone())
+                        .record_recovered(
+                            assignment,
+                            candidate.member.clone(),
+                            candidate.node.clone(),
+                        )
                         .await
                 }
                 Err(error) => Err(error.to_string()),
@@ -493,6 +506,7 @@ mod tests {
             &self,
             assignment: SandboxInstanceAssignment,
             _member: Option<String>,
+            _node: Option<String>,
         ) -> PlacementFuture {
             self.recovered.lock().unwrap().push(assignment.route);
             Box::pin(async { Ok(()) })
@@ -504,6 +518,7 @@ mod tests {
             route: route.to_string(),
             sandbox_id: sandbox_id.to_string(),
             member: None,
+            node: None,
             record: if route.starts_with("rt-unreadable") {
                 "unreadable"
             } else {

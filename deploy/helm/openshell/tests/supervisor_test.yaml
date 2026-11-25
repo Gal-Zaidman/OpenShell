@@ -1258,7 +1258,7 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: externalEnforcer.network.sandbox.nameservers is required
-  - it: requires the node topology with an external enforcer
+  - it: runs gateway-topology supervisors on any node with an external enforcer
     template: templates/supervisor.yaml
     set:
       externalEnforcer: *externalEnforcer
@@ -1266,8 +1266,10 @@ tests:
         openshell.drivers.kubernetes:
           supervisor_topology: gateway
     asserts:
-      - failedTemplate:
-          errorPattern: externalEnforcer requires supervisor_topology=node
+      - isKind:
+          of: Deployment
+      - notExists:
+          path: spec.template.spec.nodeSelector
   - it: refuses an external_enforcer table in gatewayConfig
     template: templates/supervisor.yaml
     set:

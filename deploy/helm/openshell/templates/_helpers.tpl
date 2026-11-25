@@ -964,9 +964,6 @@ Validate chart values that Helm would otherwise accept silently.
 {{- $network := $enforcer.network | default dict -}}
 {{- $sandbox := get $network "sandbox" | default dict -}}
 {{- $supervisor := get $network "supervisor" | default dict -}}
-{{- if not (include "openshell.supervisorNodeTopology" .) -}}
-{{- fail "externalEnforcer requires supervisor_topology=node; the external enforcer admits no inbound connections, so each workload needs its node's supervisor" -}}
-{{- end -}}
 {{- if not (get $enforcer "namespace") -}}
 {{- fail "externalEnforcer.namespace is required; the external enforcer runs in its own namespace" -}}
 {{- end -}}

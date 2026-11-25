@@ -39,6 +39,10 @@ pub const GATEWAY_TOPOLOGY: &str = "gateway";
 /// generation. Recovery reads it from the Sandbox resource, since the
 /// workload Pod may be gone.
 pub const ANNOTATION_SUPERVISOR_MEMBER: &str = "openshell.ai/sandbox-runtime-supervisor-member";
+/// Node a native-network generation's workload was scheduled to, which
+/// enforcer shards select by. Recovery reads it from the Sandbox resource;
+/// node-topology generations recorded before it fall back to their member.
+pub const ANNOTATION_SANDBOX_RUNTIME_NODE: &str = "openshell.ai/sandbox-runtime-node";
 /// Key of the supervisor token in `shared_supervisor.token_secret_name`.
 pub const TOKEN_SECRET_KEY: &str = "token";
 /// Annotation recording the token's expiry (Unix seconds) for operators.

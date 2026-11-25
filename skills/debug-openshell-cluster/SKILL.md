@@ -1489,6 +1489,13 @@ The Sandbox's `openshell.ai/sandbox-runtime-supervisor-member` annotation
 records its node. Until the workload Pod is scheduled, the runtime logs
 `Runtime-initiated control cannot reach the supervisor; retrying`.
 
+With `externalEnforcer.enabled` and `supervisor_topology = "gateway"`, the
+driver also launches only once the workload Pod is scheduled, and records the
+node in the Sandbox's `openshell.ai/sandbox-runtime-node` annotation; enforcer
+shards select sandboxes by it. Sandboxes dial the supervisor Service's
+ClusterIP, so the sandbox network must route to it and to every supervisor
+Pod's runtime port.
+
 With `externalEnforcer.network.supervisor.networkAttachment` set, each node
 supervisor joins that Multus network as `net1` (annotation
 `k8s.v1.cni.cncf.io/networks`), requests

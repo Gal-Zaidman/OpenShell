@@ -251,8 +251,11 @@ redeploy the gateway and then stop/start every affected sandbox.
 With `[openshell.drivers.kubernetes.external_enforcer]` configured, an external
 enforcer on the sandbox network enforces each new sandbox's network policy.
 
-The mode requires `config_delivery_mode = "poll"`; the gateway refuses to
-start otherwise.
+The mode works with `supervisor_topology = "gateway"` or `"node"`, and requires
+`config_delivery_mode = "poll"`; the gateway refuses to start otherwise. In the
+`gateway` topology each sandbox dials the supervisor Service's ClusterIP and
+may be redirected to the supervisor that owns it, so the sandbox network must
+route to the Service and to every supervisor Pod's runtime port.
 
 A sandbox runs only under the mode it was created in. After you add or remove
 `external_enforcer`, the gateway stops the sandboxes created under the other
@@ -1805,12 +1808,11 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # supervisor.requireIdentityToken here; the "node" topology always requires it.
 # require_identity_token       = false
 
-# An external enforcer launches every new sandbox in native-network mode: an
-# enforcer on the sandbox network enforces network policy, and the sandbox
-# hands agent sockets to the kernel. Helm renders this table from
-# externalEnforcer and refuses a hand-written one. It requires
-# supervisor_topology = "node" and config_delivery_mode = "poll". Don't
-# allowlist the `v1.multus-cni.io` or `k8s.v1.cni.cncf.io` domains in `allowed_pod_annotations` while it is set.
+# An external enforcer launches every new sandbox in native-network mode (see
+# Native Network Mode). Helm renders this table from externalEnforcer and
+# refuses a hand-written one. It requires supervisor_topology = "gateway" or
+# "node" and config_delivery_mode = "poll". Don't allowlist the `v1.multus-cni.io` or
+# `k8s.v1.cni.cncf.io` domains in `allowed_pod_annotations` while it is set.
 # namespace is where the enforcer runs, distinct from
 # shared_supervisor.service_namespace. The gateway keeps token_secret_name
 # there current with the enforcer token and accepts that token only beside a
@@ -1837,8 +1839,9 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # resource                     = "example.com/sriov_vf"
 # nameservers                  = ["192.168.100.1"]
 #
-# Optional: the Multus network each node supervisor joins as net1. Each sandbox
-# dials its node supervisor's net1 address instead of the Service ClusterIP.
+# Optional: the Multus network each supervisor joins as net1. In the "node"
+# topology each sandbox dials its node supervisor's net1 address instead of the
+# Service ClusterIP; in the "gateway" topology sandboxes still dial the Service.
 # The gateway reads it from the supervisor Pod's network-status at launch and
 # fails the launch without one. The address is fixed in the sandbox's boundary
 # config, so the attachment must give each node's supervisor a stable address,

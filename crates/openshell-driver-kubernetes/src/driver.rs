@@ -23,8 +23,9 @@ use crate::sandbox_runtime::{
     shared_instance_secret, supervisor_bootstrap_secret, supervisor_pod, workload_fence,
 };
 use crate::shared_supervisor::{
-    ANNOTATION_SUPERVISOR_MEMBER, ANNOTATION_SUPERVISOR_SESSION, ANNOTATION_SUPERVISOR_TOPOLOGY,
-    GATEWAY_TOPOLOGY, SharedSupervisor, SupervisorPlacement, supervisor_placement,
+    ANNOTATION_SANDBOX_RUNTIME_NODE, ANNOTATION_SUPERVISOR_MEMBER, ANNOTATION_SUPERVISOR_SESSION,
+    ANNOTATION_SUPERVISOR_TOPOLOGY, GATEWAY_TOPOLOGY, SharedSupervisor, SupervisorPlacement,
+    supervisor_placement,
 };
 use futures::{Stream, StreamExt, TryStreamExt};
 use k8s_openapi::api::authentication::v1::{
@@ -4114,28 +4115,29 @@ impl KubernetesComputeDriver {
             certificate_chain_pem: tls.certificate_chain_pem.into_bytes(),
             private_key_pem: tls.private_key_pem.into_bytes(),
         };
-        // On a supervisor network the runtime dials its own node's supervisor
-        // address, which is known only once the Pod is scheduled.
-        let supervisor_network = self
-            .config
-            .external_enforcer()
-            .and_then(|enforcer| enforcer.network.supervisor.as_ref());
-        let boundary = if matches!(target, GenerationLaunchTarget::Shared { .. })
-            && supervisor_network.is_some()
-        {
-            GenerationBoundary::Pending(Box::new(pending))
-        } else {
-            GenerationBoundary::Installed(Box::new(
-                self.install_bootstrap_boundary(
-                    namespace,
-                    names,
-                    sandbox_id,
-                    pending,
-                    workload_owner.clone(),
-                )
-                .await?,
-            ))
-        };
+        // In the node topology on a supervisor network, the runtime dials its
+        // own node's supervisor address, known only once the Pod is scheduled.
+        let dials_node_supervisor = self.config.supervisor_topology
+            == Some(SupervisorTopology::Node)
+            && self
+                .config
+                .external_enforcer()
+                .is_some_and(|enforcer| enforcer.network.supervisor.is_some());
+        let boundary =
+            if matches!(target, GenerationLaunchTarget::Shared { .. }) && dials_node_supervisor {
+                GenerationBoundary::Pending(Box::new(pending))
+            } else {
+                GenerationBoundary::Installed(Box::new(
+                    self.install_bootstrap_boundary(
+                        namespace,
+                        names,
+                        sandbox_id,
+                        pending,
+                        workload_owner.clone(),
+                    )
+                    .await?,
+                ))
+            };
         if matches!(target, GenerationLaunchTarget::Shared { .. }) {
             self.create_generation_image_pull_secrets(
                 namespace,
@@ -4162,11 +4164,13 @@ impl KubernetesComputeDriver {
             workload_pod_uid,
             workload_pod_name,
         };
-        // A node supervisor serves only its own node, so the scheduler picks
-        // the node first. Until the launch places the route there, the
-        // runtime's dials are refused and the workload doesn't start.
+        // A node supervisor serves only its own node, and enforcer shards
+        // select native-network instances by node, so the scheduler picks the
+        // node first. Until the launch places the route, the runtime's dials
+        // are refused and the workload doesn't start.
         if let GenerationLaunchTarget::Shared { route, .. } = &generation.target
-            && self.config.supervisor_topology == Some(SupervisorTopology::Node)
+            && (self.config.supervisor_topology == Some(SupervisorTopology::Node)
+                || self.config.external_enforcer().is_some())
         {
             let placement = SupervisorPlacement::Shared {
                 route: route.clone(),
@@ -4180,8 +4184,9 @@ impl KubernetesComputeDriver {
         Box::pin(self.launch_sandbox_runtime_generation(generation, None)).await
     }
 
-    /// Finish a node-topology launch once the scheduler binds the workload
-    /// Pod. A failed launch rolls the bootstrap back as a stale one would be.
+    /// Finish a launch that needs its node once the scheduler binds the
+    /// workload Pod. A failed launch rolls the bootstrap back as a stale one
+    /// would be.
     async fn launch_on_scheduled_node(
         self,
         generation: PreparedGeneration,
@@ -4268,13 +4273,17 @@ impl KubernetesComputeDriver {
     }
 
     /// Install the parts of a generation that depend on its node: the
-    /// supervisor launch and the workload's release. `node_member` is the
-    /// scheduled node in the node topology.
+    /// supervisor launch and the workload's release. `node` is the scheduled
+    /// node when the launch waited for it; in the node topology it is also
+    /// the pool member the instance is pinned to.
     async fn launch_sandbox_runtime_generation(
         &self,
         generation: PreparedGeneration,
-        node_member: Option<String>,
+        node: Option<String>,
     ) -> Result<(), KubernetesDriverError> {
+        let node_member = node
+            .clone()
+            .filter(|_| self.config.supervisor_topology == Some(SupervisorTopology::Node));
         let PreparedGeneration {
             namespace,
             cr_name,
@@ -4300,7 +4309,11 @@ impl KubernetesComputeDriver {
         );
         let launch_authentication = &launch_authentication;
         let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
-        if let Some(member) = &node_member {
+        if let Some(node) = &node {
+            let mut annotations = serde_json::json!({ANNOTATION_SANDBOX_RUNTIME_NODE: node});
+            if let Some(member) = &node_member {
+                annotations[ANNOTATION_SUPERVISOR_MEMBER] = member.as_str().into();
+            }
             patch_dynamic_object_with_resource_version_retry(
                 &sandbox_api.api,
                 cr_name,
@@ -4308,7 +4321,7 @@ impl KubernetesComputeDriver {
                     serde_json::json!({
                         "metadata": {
                             "resourceVersion": version,
-                            "annotations": {ANNOTATION_SUPERVISOR_MEMBER: member},
+                            "annotations": annotations,
                         }
                     })
                 },
@@ -4423,6 +4436,7 @@ impl KubernetesComputeDriver {
                     .launch(
                         &registration,
                         node_member.as_deref(),
+                        node.as_deref(),
                         |launch_material| async {
                             secrets
                                 .create(
@@ -4458,7 +4472,7 @@ impl KubernetesComputeDriver {
                     })?;
             }
         }
-        if node_member.is_none() {
+        if node.is_none() {
             remove_scheduling_gates(&pods, &workload_pod_name).await?;
         }
         patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
@@ -4921,6 +4935,7 @@ impl KubernetesComputeDriver {
                         ANNOTATION_SUPERVISOR_SESSION: instance_route,
                         // The new generation records its own node once scheduled.
                         ANNOTATION_SUPERVISOR_MEMBER: serde_json::Value::Null,
+                        ANNOTATION_SANDBOX_RUNTIME_NODE: serde_json::Value::Null,
                     });
                     running_patch["spec"]["podTemplate"]["spec"] = restart_pod_template_spec(
                         &volumes,
@@ -5657,33 +5672,18 @@ impl KubernetesComputeDriver {
         let Some(shared) = &self.shared_supervisor else {
             return;
         };
+        let node_topology = self.config.supervisor_topology == Some(SupervisorTopology::Node);
+        let needs_node = node_topology || self.config.external_enforcer().is_some();
         let candidates = runnable_shared_generations(sandboxes)
             .into_iter()
             .filter_map(|(object, route)| {
-                let sandbox_id = sandbox_id_from_object(object).ok()?;
-                let generation = sandbox_runtime_generation(object)?.to_string();
-                let namespace = object
-                    .metadata
-                    .namespace
-                    .clone()
-                    .unwrap_or_else(|| self.config.namespace.clone());
-                let member = object
-                    .metadata
-                    .annotations
-                    .as_ref()
-                    .and_then(|annotations| annotations.get(ANNOTATION_SUPERVISOR_MEMBER))
-                    .filter(|member| !member.is_empty())
-                    .cloned();
-                Some(RecoverableInstance {
+                recoverable_instance(
+                    object,
                     route,
-                    sandbox_id: sandbox_id.clone(),
-                    member,
-                    record: SharedInstanceSecretRecord {
-                        namespace,
-                        sandbox_id,
-                        generation,
-                    },
-                })
+                    node_topology,
+                    needs_node,
+                    &self.config.namespace,
+                )
             })
             .collect();
         // Outcomes are logged by the coordinator; a conflict is derived again
@@ -6242,6 +6242,52 @@ fn placement_for_release(object: &DynamicObject, sandbox_id: &str) -> Supervisor
     supervisor_placement(object).unwrap_or_else(|error| {
         warn!(sandbox_id, %error, "invalid sandbox-runtime supervisor placement; stopping without releasing a sandbox instance");
         SupervisorPlacement::Dedicated
+    })
+}
+
+/// The instance a shared generation recovers as, or `None` when its record is
+/// incomplete: a node-topology generation needs its member, and with
+/// `needs_node` every generation needs its node.
+fn recoverable_instance(
+    object: &DynamicObject,
+    route: String,
+    node_topology: bool,
+    needs_node: bool,
+    default_namespace: &str,
+) -> Option<RecoverableInstance<SharedInstanceSecretRecord>> {
+    let sandbox_id = sandbox_id_from_object(object).ok()?;
+    let generation = sandbox_runtime_generation(object)?.to_string();
+    let namespace = object
+        .metadata
+        .namespace
+        .clone()
+        .unwrap_or_else(|| default_namespace.to_string());
+    let annotation = |key: &str| {
+        object
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(key))
+            .filter(|value| !value.is_empty())
+            .cloned()
+    };
+    let member = annotation(ANNOTATION_SUPERVISOR_MEMBER);
+    let node = annotation(ANNOTATION_SANDBOX_RUNTIME_NODE).or_else(|| member.clone());
+    // A node generation without its node could land on any node, and a
+    // native-network one would be in no enforcer's shard.
+    if (node_topology && member.is_none()) || (needs_node && node.is_none()) {
+        return None;
+    }
+    Some(RecoverableInstance {
+        route,
+        sandbox_id: sandbox_id.clone(),
+        member,
+        node,
+        record: SharedInstanceSecretRecord {
+            namespace,
+            sandbox_id,
+            generation,
+        },
     })
 }
 
@@ -9459,6 +9505,7 @@ fn sandbox_runtime_suspension_completion_patch(resource_version: &str) -> serde_
                 ANNOTATION_SUPERVISOR_TOPOLOGY: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_SESSION: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_MEMBER: serde_json::Value::Null,
+                ANNOTATION_SANDBOX_RUNTIME_NODE: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_READINESS: "unavailable",
@@ -11300,6 +11347,55 @@ mod tests {
     }
 
     #[test]
+    fn generations_recover_only_with_the_placement_they_need() {
+        let generation = |member: Option<&str>, node: Option<&str>| {
+            let mut object = sandbox_object_for_test("uid", "sandbox-a");
+            let mut annotations = BTreeMap::from([(
+                ANNOTATION_SANDBOX_RUNTIME_GENERATION.to_string(),
+                "gen-1".to_string(),
+            )]);
+            if let Some(member) = member {
+                annotations.insert(ANNOTATION_SUPERVISOR_MEMBER.to_string(), member.to_string());
+            }
+            if let Some(node) = node {
+                annotations.insert(
+                    ANNOTATION_SANDBOX_RUNTIME_NODE.to_string(),
+                    node.to_string(),
+                );
+            }
+            object.metadata.annotations = Some(annotations);
+            object
+        };
+        let recover = |object: &DynamicObject, node_topology: bool, needs_node: bool| {
+            recoverable_instance(
+                object,
+                "route".to_string(),
+                node_topology,
+                needs_node,
+                "default",
+            )
+        };
+
+        let pinned = recover(&generation(Some("node-a"), None), true, true).expect("pinned");
+        assert_eq!(pinned.member.as_deref(), Some("node-a"));
+        // A node generation recorded before its node annotation is on its member.
+        assert_eq!(pinned.node.as_deref(), Some("node-a"));
+        assert_eq!(pinned.record.generation, "gen-1");
+        assert_eq!(pinned.record.namespace, "sandbox-namespace");
+        assert!(recover(&generation(None, None), true, true).is_none());
+        assert!(recover(&generation(Some(""), None), true, true).is_none());
+        assert!(recover(&generation(None, Some("node-a")), true, true).is_none());
+
+        let unpinned = recover(&generation(None, None), false, false).unwrap();
+        assert!(unpinned.member.is_none() && unpinned.node.is_none());
+        // A native-network gateway-topology generation needs its node.
+        assert!(recover(&generation(None, None), false, true).is_none());
+        let native = recover(&generation(None, Some("node-b")), false, true).unwrap();
+        assert!(native.member.is_none());
+        assert_eq!(native.node.as_deref(), Some("node-b"));
+    }
+
+    #[test]
     fn only_runnable_shared_generations_keep_their_instances() {
         let shared = |route: &str, operating_mode: &str, annotations: &[(&str, &str)]| {
             let mut object = sandbox_object_for_test(route, route);
@@ -11351,7 +11447,11 @@ mod tests {
         let annotations = &patch["metadata"]["annotations"];
         assert!(annotations[ANNOTATION_SUPERVISOR_TOPOLOGY].is_null());
         assert!(annotations[ANNOTATION_SUPERVISOR_SESSION].is_null());
-        for key in [ANNOTATION_SUPERVISOR_SESSION, ANNOTATION_SUPERVISOR_MEMBER] {
+        for key in [
+            ANNOTATION_SUPERVISOR_SESSION,
+            ANNOTATION_SUPERVISOR_MEMBER,
+            ANNOTATION_SANDBOX_RUNTIME_NODE,
+        ] {
             assert!(annotations.as_object().unwrap().contains_key(key), "{key}");
         }
     }
