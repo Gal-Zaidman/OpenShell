@@ -202,7 +202,10 @@ The normalized certificates augment the default bundled, system, or native
 roots used for sandbox destination TLS. Normal certificate-chain and hostname
 verification remains enabled. A configured CA can authenticate every
 policy-permitted endpoint whose certificate chains to that CA and matches the
-requested hostname, so scope private CAs accordingly.
+requested hostname, so scope private CAs accordingly. Agent processes trust
+them too: `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+`GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT` all name the sandbox's combined bundle,
+which holds the system roots, the OpenShell CA, and these certificates.
 
 This setting is separate from all other trust domains:
 
