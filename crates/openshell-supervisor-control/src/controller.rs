@@ -30,6 +30,7 @@
 //! at once.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,9 +42,10 @@ use tonic::{Status, Streaming};
 
 use crate::pool_limits::PoolLimits;
 use crate::proto::{
-    AssignmentSnapshot, HostAccepted, HostGatewayHeartbeat, HostGatewayMessage, HostHello,
-    HostMessage, HostRedirect, HostStatus, PoolMember, RouteOwner, SandboxInstanceAssignment,
-    SandboxInstanceStatus, SandboxInstanceTakeover, host_gateway_message, host_message,
+    AssignmentSnapshot, EnforcerHello, HostAccepted, HostGatewayHeartbeat, HostGatewayMessage,
+    HostHello, HostMessage, HostRedirect, HostStatus, PoolMember, RouteOwner,
+    SandboxInstanceAssignment, SandboxInstanceStatus, SandboxInstanceTakeover,
+    host_gateway_message, host_message,
 };
 
 /// Recovery deadline a supervisor pool offers each sandbox runtime unless the
@@ -93,10 +95,11 @@ pub struct HostIdentity {
 
 /// What a connected host may do, from the profile of the token that
 /// authenticated it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HostRole {
     /// A shared supervisor: owns assigned instances and receives their launch
     /// material and takeover grants.
+    #[default]
     Supervisor,
     /// An external enforcer: receives the pool's desired set without launch
     /// material and acknowledges what it enforces.
@@ -182,6 +185,22 @@ impl InstanceOwner {
     }
 }
 
+/// The sandbox generation a desired route runs, as enforcers are sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesiredInstance {
+    pub sandbox_id: String,
+    pub generation: String,
+}
+
+impl DesiredInstance {
+    fn of(assignment: &SandboxInstanceAssignment) -> Self {
+        Self {
+            sandbox_id: assignment.sandbox_id.clone(),
+            generation: assignment.generation.clone(),
+        }
+    }
+}
+
 /// A live pool member as the gateway's durable membership records show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberView {
@@ -203,7 +222,7 @@ pub struct PoolView {
     pub owners: BTreeMap<String, InstanceOwner>,
     /// Every route the pool must run, from the gateway's durable records. An
     /// owned route that is not desired was withdrawn.
-    pub desired: BTreeSet<String>,
+    pub desired: BTreeMap<String, DesiredInstance>,
     /// Assignments, launch material included, this gateway replica loaded
     /// for routes its members own. An owned desired route missing here is
     /// kept by its owner as it is.
@@ -312,11 +331,15 @@ struct Pool {
     withdrawals: BTreeSet<String>,
     /// Recovery deadline offered to every instance's runtime.
     recovery_timeout_secs: u32,
+    /// When the records of the latest view were listed, whether or not the
+    /// view changed anything.
+    listed_at: Option<tokio::time::Instant>,
 }
 
 impl Pool {
     fn new(recovery_timeout_secs: u32) -> Self {
         Self {
+            listed_at: None,
             loaded: false,
             view: PoolView::default(),
             owned_since: BTreeMap::new(),
@@ -341,6 +364,7 @@ struct HostSession {
     /// Latest report of this session.
     status: Option<HostStatus>,
     connected_at_ms: i64,
+    attached_at: tokio::time::Instant,
     /// Ownership term of each route the snapshots sent on this stream assign
     /// or keep, with the revision that first installed that term.
     terms: BTreeMap<String, (u64, u64)>,
@@ -365,8 +389,20 @@ impl HostSession {
 
 #[derive(Default)]
 struct Observed {
+    /// Pool member sessions.
     sessions: BTreeMap<u64, HostSession>,
+    /// Enforcer sessions; never pool members.
+    enforcers: BTreeMap<u64, HostSession>,
     next_session: u64,
+}
+
+impl Observed {
+    fn session_mut(&mut self, id: u64) -> Option<&mut HostSession> {
+        match self.sessions.get_mut(&id) {
+            Some(session) => Some(session),
+            None => self.enforcers.get_mut(&id),
+        }
+    }
 }
 
 struct Inner {
@@ -380,6 +416,9 @@ struct Inner {
     credential: watch::Sender<Option<SupervisorCredential>>,
     /// Latest enforcer token; `None` unless native-network mode mints one.
     enforcer_credential: watch::Sender<Option<SupervisorCredential>>,
+    /// The workload nameservers enforcers must declare; `None` refuses
+    /// enforcers.
+    enforcer_nameservers: Mutex<Option<BTreeSet<IpAddr>>>,
     /// Current revision of everything snapshots are derived from; 0 while
     /// uninitialized.
     revision: watch::Sender<u64>,
@@ -456,6 +495,7 @@ impl SupervisorHostController {
                 placement: Mutex::new(None),
                 credential: watch::Sender::new(None),
                 enforcer_credential: watch::Sender::new(None),
+                enforcer_nameservers: Mutex::new(None),
                 revision: watch::Sender::new(0),
                 membership: watch::Sender::new(0),
                 observed: Mutex::new(Observed::default()),
@@ -564,6 +604,12 @@ impl SupervisorHostController {
         self.inner.credential.subscribe()
     }
 
+    /// Accept enforcer streams that declare exactly these workload
+    /// nameservers.
+    pub fn accept_enforcers(&self, nameservers: &[IpAddr]) {
+        *lock(&self.inner.enforcer_nameservers) = Some(nameservers.iter().copied().collect());
+    }
+
     /// Publish a freshly minted enforcer token for delivery to the enforcer.
     pub fn publish_enforcer_credential(&self, credential: SupervisorCredential) {
         self.inner
@@ -634,7 +680,9 @@ impl SupervisorHostController {
             pool.launched
                 .insert(assignment.route.clone(), tokio::time::Instant::now());
             pool.withdrawals.remove(&assignment.route);
-            pool.view.desired.insert(assignment.route.clone());
+            pool.view
+                .desired
+                .insert(assignment.route.clone(), DesiredInstance::of(&assignment));
         }
         let next = desired.revision + 1;
         desired.stopping.remove(&assignment.route);
@@ -682,6 +730,7 @@ impl SupervisorHostController {
         let mut desired = lock(&self.inner.desired);
         let mut pool_guard = lock(&self.inner.pool);
         let pool = &mut *pool_guard;
+        pool.listed_at = Some(pool.listed_at.map_or(listed_at, |last| last.max(listed_at)));
         pool.placed
             .retain(|_, (_, placed_at)| *placed_at >= listed_at);
         for (route, (owner, _)) in &pool.placed {
@@ -692,8 +741,9 @@ impl SupervisorHostController {
         pool.launched
             .retain(|_, launched_at| *launched_at >= listed_at);
         for route in pool.launched.keys() {
-            view.desired.insert(route.clone());
             if let Some(assigned) = desired.assignments.get(route) {
+                view.desired
+                    .insert(route.clone(), DesiredInstance::of(&assigned.assignment));
                 view.assignments
                     .entry(route.clone())
                     .or_insert_with(|| assigned.assignment.clone());
@@ -706,7 +756,12 @@ impl SupervisorHostController {
         let now = tokio::time::Instant::now();
         let stopping_before = desired.stopping.len();
         if pool.loaded {
-            for route in pool.view.desired.difference(&view.desired) {
+            for route in pool
+                .view
+                .desired
+                .keys()
+                .filter(|route| !view.desired.contains_key(*route))
+            {
                 if let Some(owner) = pool.view.owners.get(route) {
                     desired
                         .stopping
@@ -719,7 +774,7 @@ impl SupervisorHostController {
         // withdrawal recorded.
         desired
             .stopping
-            .retain(|route, _| !view.desired.contains(route));
+            .retain(|route, _| !view.desired.contains_key(route));
         let stops_changed = desired.stopping.len() != stopping_before;
         if pool.loaded && desired.initialized && pool.view == view && !stops_changed {
             return;
@@ -985,13 +1040,26 @@ impl SupervisorHostController {
         let Some(member) = &hello.member else {
             return Err(Status::failed_precondition(MISSING_MEMBER));
         };
-        validate_member(member).map_err(Status::invalid_argument)?;
-        if self.members_bound_to_nodes() {
-            validate_node(identity.node.as_deref(), &member.member_id)?;
+        let enforcer = identity.role == HostRole::Enforcer;
+        validate_enforcer(
+            identity.role,
+            hello.enforcer.as_ref(),
+            lock(&self.inner.enforcer_nameservers).as_ref(),
+        )?;
+        if enforcer {
+            validate_member_id(&member.member_id).map_err(Status::invalid_argument)?;
+        } else {
+            validate_member(member).map_err(Status::invalid_argument)?;
+            if self.members_bound_to_nodes() {
+                validate_node(identity.node.as_deref(), &member.member_id)?;
+            }
         }
         let member_id = member.member_id.clone();
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
-        let home = home(&member_id, hello.accepts_redirect);
+        // Enforcers are served by whichever replica they dial.
+        let home = (!enforcer)
+            .then(|| home(&member_id, hello.accepts_redirect))
+            .flatten();
         if hello.accepts_redirect
             && let Some(peer_endpoint) = home
         {
@@ -1011,7 +1079,8 @@ impl SupervisorHostController {
                     nanos: 0,
                 }),
                 peer_endpoint,
-                route_lookups: true,
+                // Route owners name supervisors; an enforcer needs none.
+                route_lookups: !enforcer,
             })),
         }))
         .await
@@ -1019,7 +1088,7 @@ impl SupervisorHostController {
         let controller = self.clone();
         tokio::spawn(async move {
             controller
-                .run_session(session_id, expires_at, inbound, tx, superseded)
+                .run_session(session_id, expires_at, inbound, tx, superseded, !enforcer)
                 .await;
             controller.end_session(session_id);
         });
@@ -1041,15 +1110,20 @@ impl SupervisorHostController {
             .ok_or_else(|| Status::failed_precondition(MISSING_MEMBER))?;
         let mut observed = lock(&self.inner.observed);
         let member_id = member.member_id.clone();
-        let replaced = observed
-            .sessions
+        let enforcer = identity.role == HostRole::Enforcer;
+        let sessions = if enforcer {
+            &observed.enforcers
+        } else {
+            &observed.sessions
+        };
+        let replaced = sessions
             .values()
             .filter(|session| session.member_id() == member_id)
             .map(|session| session.id)
             .collect::<Vec<_>>();
         if let Some(current) = replaced
             .iter()
-            .filter_map(|id| observed.sessions.get(id))
+            .filter_map(|id| sessions.get(id))
             .find(|session| session.instance_id == hello.instance_id)
             && hello.connection_epoch <= current.connection_epoch
         {
@@ -1059,8 +1133,13 @@ impl SupervisorHostController {
         }
         observed.next_session += 1;
         let id = observed.next_session;
+        let sessions = if enforcer {
+            &mut observed.enforcers
+        } else {
+            &mut observed.sessions
+        };
         for previous in replaced {
-            if let Some(previous) = observed.sessions.remove(&previous) {
+            if let Some(previous) = sessions.remove(&previous) {
                 tracing::info!(
                     subject = %previous.identity.subject,
                     instance_id = %previous.instance_id,
@@ -1073,6 +1152,7 @@ impl SupervisorHostController {
         }
         tracing::info!(
             subject = %identity.subject,
+            role = ?identity.role,
             instance_id = %hello.instance_id,
             member = %member_id,
             connection_epoch = hello.connection_epoch,
@@ -1080,7 +1160,7 @@ impl SupervisorHostController {
             "supervisor host attached"
         );
         let (superseded, watch) = watch::channel(false);
-        observed.sessions.insert(
+        sessions.insert(
             id,
             HostSession {
                 id,
@@ -1092,19 +1172,26 @@ impl SupervisorHostController {
                 sent_revision: 0,
                 status: None,
                 connected_at_ms: unix_millis(),
+                attached_at: tokio::time::Instant::now(),
                 terms: BTreeMap::new(),
                 pending_terms: None,
             },
         );
         drop(observed);
-        self.membership_changed();
+        if !enforcer {
+            self.membership_changed();
+        }
         Ok((id, watch))
     }
 
     fn end_session(&self, id: u64) {
         let mut observed = lock(&self.inner.observed);
-        let Some(session) = observed.sessions.remove(&id) else {
-            return;
+        let (session, member) = match observed.sessions.remove(&id) {
+            Some(session) => (session, true),
+            None => match observed.enforcers.remove(&id) {
+                Some(session) => (session, false),
+                None => return,
+            },
         };
         drop(observed);
         tracing::info!(
@@ -1114,7 +1201,9 @@ impl SupervisorHostController {
             session = id,
             "supervisor host detached; hosted instances keep running"
         );
-        self.membership_changed();
+        if member {
+            self.membership_changed();
+        }
     }
 
     /// Note that `revision` was sent on session `id`. A route keeps the
@@ -1123,7 +1212,7 @@ impl SupervisorHostController {
     /// it already had, and a route the snapshot omits has none.
     fn record_sent(&self, id: u64, revision: u64) {
         let mut observed = lock(&self.inner.observed);
-        if let Some(session) = observed.sessions.get_mut(&id) {
+        if let Some(session) = observed.session_mut(id) {
             session.sent_revision = session.sent_revision.max(revision);
             if let Some(pending) = session
                 .pending_terms
@@ -1159,9 +1248,14 @@ impl SupervisorHostController {
     fn record_status(&self, id: u64, status: HostStatus) -> Result<(), &'static str> {
         let max_reported_instances = self.pool_limits().max_reported_instances();
         let mut observed = lock(&self.inner.observed);
-        let Some(session) = observed.sessions.get_mut(&id) else {
+        let Some(session) = observed.session_mut(id) else {
             return Err("report from a superseded supervisor host session");
         };
+        if session.identity.role == HostRole::Enforcer
+            && (!status.instances.is_empty() || status.leaving)
+        {
+            return Err("an enforcer host reports only its applied revision");
+        }
         if status.applied_revision > session.sent_revision {
             return Err("supervisor host acknowledged a revision it was never sent");
         }
@@ -1225,6 +1319,9 @@ impl SupervisorHostController {
             return None;
         }
         let mut observed = lock(&self.inner.observed);
+        if let Some(enforcer) = observed.enforcers.get(&id) {
+            return enforcer_snapshot(desired.revision, &pool, enforcer);
+        }
         let session = observed.sessions.get_mut(&id)?;
         let member_id = session.member_id().to_string();
         let instance_id = session.instance_id.clone();
@@ -1261,7 +1358,7 @@ impl SupervisorHostController {
                     .iter()
                     .filter(|(route, owner)| {
                         owner.member_id == *member_id
-                            && !pool.view.desired.contains(*route)
+                            && !pool.view.desired.contains_key(*route)
                             && !desired.stopping.contains_key(*route)
                     })
                     .map(|(route, _)| route.clone()),
@@ -1277,7 +1374,7 @@ impl SupervisorHostController {
             .iter()
             .filter(|(route, owner)| {
                 owned_by_session(owner)
-                    && pool.view.desired.contains(*route)
+                    && pool.view.desired.contains_key(*route)
                     && !desired.assignments.contains_key(*route)
                     && !desired.stopping.contains_key(*route)
             })
@@ -1310,6 +1407,7 @@ impl SupervisorHostController {
         mut inbound: Streaming<HostMessage>,
         tx: mpsc::Sender<Result<HostGatewayMessage, Status>>,
         mut superseded: watch::Receiver<bool>,
+        route_lookups: bool,
     ) {
         // A bearer is verified once per stream, so the stream lives no longer
         // than the token did. Hosted instances are unaffected; the host
@@ -1383,7 +1481,7 @@ impl SupervisorHostController {
                     Some(Ok(HostMessage { payload: Some(host_message::Payload::Heartbeat(_)) })) => {
                         last_heard = tokio::time::Instant::now();
                     }
-                    Some(Ok(HostMessage { payload: Some(host_message::Payload::RouteLookup(lookup)) })) => {
+                    Some(Ok(HostMessage { payload: Some(host_message::Payload::RouteLookup(lookup)) })) if route_lookups => {
                         last_heard = tokio::time::Instant::now();
                         let owner = self.route_owner(lookup.route);
                         if !send(host_gateway_message::Payload::RouteOwner(owner)).await {
@@ -1426,6 +1524,80 @@ impl SupervisorHostController {
     }
 }
 
+/// The pool's whole desired set for an enforcer stream, once listed after the
+/// stream attached. An earlier view, as another replica's could be, may lack
+/// a generation just published elsewhere, and the enforcer would clear it.
+/// A launch is published before it is assigned, and records are listed after
+/// `listed_at` is taken, so a later listing includes it.
+fn enforcer_snapshot(
+    revision: u64,
+    pool: &Pool,
+    session: &HostSession,
+) -> Option<AssignmentSnapshot> {
+    if pool
+        .listed_at
+        .is_none_or(|listed_at| listed_at < session.attached_at)
+    {
+        return None;
+    }
+    Some(AssignmentSnapshot {
+        revision,
+        instances: pool
+            .view
+            .desired
+            .values()
+            .map(|instance| SandboxInstanceAssignment {
+                sandbox_id: instance.sandbox_id.clone(),
+                generation: instance.generation.clone(),
+                ..SandboxInstanceAssignment::default()
+            })
+            .collect(),
+        pool: false,
+        ..AssignmentSnapshot::default()
+    })
+}
+
+/// A hello carries an enforcer section exactly when an enforcer token opened
+/// the stream, and an enforcer declares the configured workload nameservers.
+fn validate_enforcer(
+    role: HostRole,
+    hello: Option<&EnforcerHello>,
+    configured: Option<&BTreeSet<IpAddr>>,
+) -> Result<(), Status> {
+    let hello = match (role, hello) {
+        (HostRole::Supervisor, None) => return Ok(()),
+        (HostRole::Supervisor, Some(_)) => {
+            return Err(Status::invalid_argument(
+                "a supervisor token cannot attach as an enforcer",
+            ));
+        }
+        (HostRole::Enforcer, None) => {
+            return Err(Status::invalid_argument(
+                "an enforcer token must attach with an enforcer hello",
+            ));
+        }
+        (HostRole::Enforcer, Some(hello)) => hello,
+    };
+    let Some(configured) = configured else {
+        return Err(Status::failed_precondition(
+            "this gateway accepts no enforcer; configure external_enforcer",
+        ));
+    };
+    let declared = hello
+        .workload_nameservers
+        .iter()
+        .map(|address| address.parse::<IpAddr>())
+        .collect::<Result<BTreeSet<_>, _>>()
+        .map_err(|_| Status::invalid_argument("the enforcer declared an invalid nameserver"))?;
+    if declared != *configured {
+        return Err(Status::failed_precondition(format!(
+            "the enforcer's workload nameservers {declared:?} are not the configured \
+             external_enforcer.network.sandbox.nameservers {configured:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Why a hello without a pool member is refused.
 const MISSING_MEMBER: &str = "the shared supervisor did not name its pool member; set \
 OPENSHELL_SUPERVISOR_POOL_MEMBER_ID to a stable member ID and \
@@ -1453,17 +1625,20 @@ fn validate_node(node: Option<&str>, member_id: &str) -> Result<(), Status> {
     }
 }
 
-/// Check a pool member's identity, naming the setting that is wrong.
-fn validate_member(member: &PoolMember) -> Result<(), &'static str> {
-    let valid = |value: &str| {
-        !value.is_empty() && value.len() <= 253 && !value.chars().any(char::is_whitespace)
-    };
-    if !valid(&member.member_id) {
+/// Check a host's member ID, naming the setting that is wrong.
+fn validate_member_id(member_id: &str) -> Result<(), &'static str> {
+    if member_id.is_empty() || member_id.len() > 253 || member_id.chars().any(char::is_whitespace) {
         return Err(
             "the shared supervisor's pool member id is empty or invalid; set \
 OPENSHELL_SUPERVISOR_POOL_MEMBER_ID to a stable member ID",
         );
     }
+    Ok(())
+}
+
+/// Check a pool member's identity, naming the setting that is wrong.
+fn validate_member(member: &PoolMember) -> Result<(), &'static str> {
+    validate_member_id(&member.member_id)?;
     if member
         .runtime_address
         .parse::<std::net::SocketAddr>()
@@ -1632,6 +1807,7 @@ mod tests {
                 runtime_address: format!("10.0.0.{}:5500", member.len()),
             }),
             accepts_redirect: false,
+            enforcer: None,
         }
     }
 
@@ -1680,7 +1856,15 @@ mod tests {
             .collect::<BTreeMap<_, _>>();
         PoolView {
             members,
-            desired: owners.keys().cloned().collect(),
+            desired: owners
+                .keys()
+                .map(|route| {
+                    (
+                        route.clone(),
+                        DesiredInstance::of(&assignment(route, route.as_bytes())),
+                    )
+                })
+                .collect(),
             assignments: owners
                 .keys()
                 .map(|route| (route.clone(), assignment(route, route.as_bytes())))
@@ -1697,6 +1881,151 @@ mod tests {
             .iter()
             .map(|instance| instance.route.as_str())
             .collect()
+    }
+
+    fn enforcer_identity() -> HostIdentity {
+        HostIdentity {
+            subject: "openshell-enforcer:test".to_string(),
+            role: HostRole::Enforcer,
+            ..identity()
+        }
+    }
+
+    fn enforcer_hello(member: &str, process: &str, connection_epoch: u64) -> HostHello {
+        HostHello {
+            member: Some(PoolMember {
+                member_id: member.to_string(),
+                runtime_address: String::new(),
+            }),
+            enforcer: Some(EnforcerHello {
+                workload_nameservers: vec!["192.168.100.1".to_string()],
+            }),
+            ..member_hello(member, process, connection_epoch)
+        }
+    }
+
+    #[test]
+    fn enforcer_hellos_match_the_token_and_the_configured_nameservers() {
+        let configured =
+            BTreeSet::from(["192.168.100.1".parse().unwrap(), "fd00::1".parse().unwrap()]);
+        let declared = |nameservers: &[&str]| EnforcerHello {
+            workload_nameservers: nameservers.iter().map(ToString::to_string).collect(),
+        };
+        let both = declared(&["fd00::1", "192.168.100.1"]);
+        validate_enforcer(HostRole::Supervisor, None, Some(&configured)).unwrap();
+        validate_enforcer(HostRole::Enforcer, Some(&both), Some(&configured)).unwrap();
+        for (role, hello, configured, message) in [
+            (
+                HostRole::Supervisor,
+                Some(&both),
+                Some(&configured),
+                "cannot attach as an enforcer",
+            ),
+            (
+                HostRole::Enforcer,
+                None,
+                Some(&configured),
+                "must attach with an enforcer hello",
+            ),
+            (HostRole::Enforcer, Some(&both), None, "accepts no enforcer"),
+            (
+                HostRole::Enforcer,
+                Some(&declared(&["192.168.100.1"])),
+                Some(&configured),
+                "not the configured",
+            ),
+            (
+                HostRole::Enforcer,
+                Some(&declared(&["resolver.example"])),
+                Some(&configured),
+                "invalid nameserver",
+            ),
+        ] {
+            let error = validate_enforcer(role, hello, configured).unwrap_err();
+            assert!(error.message().contains(message), "{}", error.message());
+        }
+    }
+
+    #[test]
+    fn enforcers_get_the_desired_set_and_are_never_members() {
+        let controller = SupervisorHostController::new();
+        let mut changes = controller.membership_changes();
+        changes.mark_unchanged();
+        let before_attach = tokio::time::Instant::now();
+        let (first, superseded) = controller
+            .begin_session(
+                enforcer_identity(),
+                &enforcer_hello("enforcer-0", "boot-1", 1),
+            )
+            .unwrap();
+        let (member, _) = controller
+            .begin_session(identity(), &member_hello("enforcer-0", "boot-1", 1))
+            .unwrap();
+        changes.mark_unchanged();
+        // An enforcer named like a member supersedes only enforcers.
+        let (enforcer, _) = controller
+            .begin_session(
+                enforcer_identity(),
+                &enforcer_hello("enforcer-0", "boot-1", 2),
+            )
+            .unwrap();
+        assert!(*superseded.borrow());
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(controller.connected_members().len(), 1);
+        controller.end_session(member);
+        assert!(!controller.host_connected());
+        changes.mark_unchanged();
+
+        // A view listed before the stream attached may lack a generation
+        // another replica just published; nothing is sent until a later one.
+        let view = loaded_view(
+            vec![member_view("m1", "p1")],
+            [("rt-a", owner("m1", "p1", 1))],
+        );
+        controller.update_pool(view.clone(), before_attach);
+        assert!(controller.snapshot(enforcer).is_none());
+        // An unchanged view listed later is enough.
+        controller.update_pool(view, tokio::time::Instant::now());
+        let snapshot = controller.snapshot(enforcer).unwrap();
+        assert!(!snapshot.pool);
+        assert_eq!(
+            snapshot.instances,
+            vec![SandboxInstanceAssignment {
+                sandbox_id: "sandbox-rt-a".to_string(),
+                generation: "gen".to_string(),
+                ..SandboxInstanceAssignment::default()
+            }]
+        );
+        assert!(snapshot.stop_routes.is_empty() && snapshot.route_directory.is_empty());
+        assert!(snapshot.recovery_timeout.is_none());
+
+        // Launches and withdrawals here reach the enforcer at once.
+        controller.assign(assignment("rt-b", b"b")).unwrap();
+        assert_eq!(controller.snapshot(enforcer).unwrap().instances.len(), 2);
+        controller.unassign("rt-a");
+        let snapshot = controller.snapshot(enforcer).unwrap();
+        assert_eq!(snapshot.instances.len(), 1);
+        assert_eq!(snapshot.instances[0].sandbox_id, "sandbox-rt-b");
+
+        // An enforcer reports only the revision it applied.
+        controller.record_sent(enforcer, snapshot.revision);
+        assert!(
+            controller
+                .record_status(enforcer, status(snapshot.revision, &["rt-b"]))
+                .is_err()
+        );
+        let leaving = HostStatus {
+            leaving: true,
+            ..status(snapshot.revision, &[])
+        };
+        assert!(controller.record_status(enforcer, leaving).is_err());
+        controller
+            .record_status(enforcer, status(snapshot.revision, &[]))
+            .unwrap();
+        assert!(controller.member_reports().is_empty());
+        controller.end_session(first);
+        controller.end_session(enforcer);
+        assert!(!changes.has_changed().unwrap());
     }
 
     #[test]
@@ -1746,7 +2075,13 @@ mod tests {
         );
         for index in 0..crate::pool_limits::MAX_POOL_INSTANCES_CEILING {
             let route = format!("rt-{index:029}");
-            view.desired.insert(route.clone());
+            view.desired.insert(
+                route.clone(),
+                DesiredInstance {
+                    sandbox_id: route.clone(),
+                    generation: "generation".to_string(),
+                },
+            );
             view.owners.insert(route, owner("m-2", "p2", 1));
         }
         controller.update_pool(view, tokio::time::Instant::now());
@@ -2176,6 +2511,7 @@ mod tests {
                     connection_epoch: 1,
                     member: None,
                     accepts_redirect: false,
+                    enforcer: None,
                 },
             )
             .unwrap_err();

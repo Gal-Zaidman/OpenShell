@@ -1304,16 +1304,30 @@ impl KubernetesComputeDriver {
         if let Some(shared) = &shared_supervisor {
             let node_topology = config.supervisor_topology == Some(SupervisorTopology::Node);
             let controller = shared.supervision().controller();
+            let account = |service_account: &String, identity_required| HostAccount {
+                namespace: shared.config().service_namespace.clone(),
+                service_account: service_account.clone(),
+                identity_required,
+            };
             controller.require_host_identity(
                 HostRole::Supervisor,
-                HostAccount {
-                    namespace: shared.config().service_namespace.clone(),
-                    service_account: shared.config().service_account_name.clone(),
-                    identity_required: shared.config().require_identity_token || node_topology,
-                },
+                account(
+                    &shared.config().service_account_name,
+                    shared.config().require_identity_token || node_topology,
+                ),
             );
             if node_topology {
                 controller.bind_members_to_nodes();
+            }
+            if let Some(enforcer) = config.external_enforcer() {
+                controller.require_host_identity(
+                    HostRole::Enforcer,
+                    HostAccount {
+                        namespace: enforcer.namespace.clone(),
+                        service_account: enforcer.service_account_name.clone(),
+                        identity_required: true,
+                    },
+                );
             }
             shared.spawn_token_secret_writer(
                 client.clone(),
@@ -2327,7 +2341,7 @@ impl KubernetesComputeDriver {
             let Some(owner) = view
                 .owners
                 .get(route)
-                .filter(|_| view.desired.contains(route))
+                .filter(|_| view.desired.contains_key(route))
             else {
                 return Ok(None);
             };
@@ -9891,6 +9905,7 @@ mod tests {
             external_enforcer: Some(crate::ExternalEnforcerConfig {
                 namespace: "openshell-enforcer".to_string(),
                 token_secret_name: "enforcer-token".to_string(),
+                service_account_name: "enforcer".to_string(),
                 network: crate::ExternalEnforcerNetwork {
                     sandbox: crate::SandboxNetwork {
                         network: crate::PodNetwork {

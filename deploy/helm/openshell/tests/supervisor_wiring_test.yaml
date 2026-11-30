@@ -115,6 +115,7 @@ tests:
       externalEnforcer:
         enabled: true
         namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -172,12 +173,13 @@ tests:
               - get
               - patch
         documentIndex: 0
-  - it: lets the gateway replace the external enforcer token in its namespace
+  - it: lets the gateway replace the external enforcer token and verify its Pods in its namespace
     template: templates/external-enforcer-role.yaml
     set:
       externalEnforcer:
         enabled: true
         namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -193,6 +195,12 @@ tests:
       - equal:
           path: rules
           value:
+            - apiGroups:
+                - ""
+              resources:
+                - pods
+              verbs:
+                - get
             - apiGroups:
                 - ""
               resources:

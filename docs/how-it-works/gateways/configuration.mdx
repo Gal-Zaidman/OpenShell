@@ -255,15 +255,20 @@ The enforcer runs in its own namespace, `external_enforcer.namespace`, which
 must differ from the supervisor's. It authenticates to the gateway with an
 enforcer token. The gateway mints and renews it like the supervisor token and
 writes it to the `external_enforcer.token_secret_name` Secret in that
-namespace. An enforcer can attach to the assignment stream and read and
-acknowledge sandbox configuration only; it can't launch, take over, or act as
-a sandbox.
+namespace. The gateway accepts the enforcer token only with a Pod-bound
+projected ServiceAccount token (audience `openshell-enforcer`) for
+`external_enforcer.service_account_name` in that namespace, which it checks
+with Kubernetes TokenReview, so the Secret alone doesn't admit a caller. An
+enforcer can attach to the assignment stream and read and acknowledge sandbox
+configuration only; it can't launch, take over, or act as a sandbox.
 
-With Helm, set `externalEnforcer.enabled`, `externalEnforcer.namespace`, and
-`externalEnforcer.network`. The namespace must already exist; the chart creates
-the `<release>-external-enforcer-token` Secret there and a Role that lets the
-gateway update it. Without the chart, create the Secret and grant the gateway
-`get` and `patch` on it in that namespace.
+With Helm, set `externalEnforcer.enabled`, `externalEnforcer.namespace`,
+`externalEnforcer.serviceAccountName`, and `externalEnforcer.network`. The
+namespace must already exist; the chart creates the
+`<release>-external-enforcer-token` Secret there and a Role that lets the
+gateway update it and read the enforcer's Pods. Without the chart, create the
+Secret and grant the gateway `get` and `patch` on it and `get` on Pods in that
+namespace.
 
 ## Migrate to schema version 2
 
@@ -1785,10 +1790,12 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # allowlist the `v1.multus-cni.io` or `k8s.v1.cni.cncf.io` domains in `allowed_pod_annotations` while it is set.
 # namespace is where the enforcer runs, distinct from
 # shared_supervisor.service_namespace. The gateway keeps token_secret_name
-# there current with the enforcer token.
+# there current with the enforcer token and accepts that token only beside a
+# pod-bound token for service_account_name there.
 # [openshell.drivers.kubernetes.external_enforcer]
 # namespace                    = "openshell-enforcer"
 # token_secret_name            = "openshell-external-enforcer-token"
+# service_account_name         = "external-enforcer"
 #
 # Multus network that replaces the cluster network of every new sandbox pod
 # (`v1.multus-cni.io/default-network`), the extended resource its device

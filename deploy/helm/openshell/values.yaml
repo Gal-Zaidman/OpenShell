@@ -194,6 +194,10 @@ externalEnforcer:
   # release namespace. The chart creates the external enforcer's token Secret
   # and the gateway's Role there.
   namespace: ""
+  # -- ServiceAccount in `namespace` the external enforcer's Pods run as. The
+  # gateway accepts the external enforcer token only beside a pod-bound token
+  # for it (audience `openshell-enforcer`).
+  serviceAccountName: ""
   network:
     # The only network of every new sandbox Pod.
     sandbox:

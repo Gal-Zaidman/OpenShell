@@ -341,6 +341,9 @@ pub struct ExternalEnforcerConfig {
     /// external enforcer token (key `token`), which the external enforcer
     /// mounts.
     pub token_secret_name: String,
+    /// `ServiceAccount` in `namespace` the external enforcer's Pods run as; a
+    /// pod-bound token for it must accompany the external enforcer token.
+    pub service_account_name: String,
     pub network: ExternalEnforcerNetwork,
 }
 
@@ -385,6 +388,11 @@ impl ExternalEnforcerConfig {
         }
         if !is_dns_subdomain(&self.token_secret_name) {
             return Err("external_enforcer.token_secret_name must be a DNS subdomain name".into());
+        }
+        if !is_dns_subdomain(&self.service_account_name) {
+            return Err(
+                "external_enforcer.service_account_name must be a DNS subdomain name".into(),
+            );
         }
         let sandbox = &self.network.sandbox;
         sandbox
@@ -1684,6 +1692,7 @@ mod tests {
             [external_enforcer]
             namespace = "openshell-enforcer"
             token_secret_name = "openshell-enforcer-token"
+            service_account_name = "external-enforcer"
 
             [external_enforcer.network.sandbox]
             network_attachment = "openshell/sandbox-vf"
@@ -1786,8 +1795,13 @@ mod tests {
             error.contains("external_enforcer.token_secret_name"),
             "{error}"
         );
+        let error = with(&|enforcer| enforcer.service_account_name.clear()).unwrap_err();
+        assert!(
+            error.contains("external_enforcer.service_account_name"),
+            "{error}"
+        );
 
-        for missing in ["namespace", "token_secret_name"] {
+        for missing in ["namespace", "token_secret_name", "service_account_name"] {
             let mut value = toml::Value::try_from(&config).unwrap();
             value["external_enforcer"]
                 .as_table_mut()

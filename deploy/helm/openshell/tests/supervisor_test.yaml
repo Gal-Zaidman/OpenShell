@@ -1155,6 +1155,7 @@ tests:
       externalEnforcer: &externalEnforcer
         enabled: true
         namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -1166,7 +1167,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'external_enforcer = \{ namespace = "openshell-enforcer", network = \{ sandbox = \{ nameservers = \["192.168.100.1"\], network_attachment = "openshell/sandbox-vf", resource = "example.com/sandbox-vf" \} \}, token_secret_name = "openshell-external-enforcer-token" \}'
+          pattern: 'external_enforcer = \{ namespace = "openshell-enforcer", network = \{ sandbox = \{ nameservers = \["192.168.100.1"\], network_attachment = "openshell/sandbox-vf", resource = "example.com/sandbox-vf" \} \}, service_account_name = "external-enforcer", token_secret_name = "openshell-external-enforcer-token" \}'
       - notMatchRegex:
           path: data["gateway.toml"]
           pattern: 'shared_supervisor = \{[^\n]*enforcer'
@@ -1199,12 +1200,25 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: externalEnforcer.namespace is required
+  - it: requires the external enforcer ServiceAccount
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: openshell-enforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer.serviceAccountName is required
   - it: requires the sandbox network
     template: templates/supervisor.yaml
     set:
       externalEnforcer:
         enabled: true
         namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: node
@@ -1217,6 +1231,7 @@ tests:
       externalEnforcer:
         enabled: true
         namespace: gateway
+        serviceAccountName: external-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -1233,6 +1248,7 @@ tests:
       externalEnforcer:
         enabled: true
         namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -1366,6 +1382,7 @@ tests:
       externalEnforcer: &supervisorNetworkEnforcer
         enabled: true
         namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -1493,6 +1510,7 @@ tests:
       externalEnforcer:
         enabled: true
         namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf

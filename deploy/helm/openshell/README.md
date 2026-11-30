@@ -666,6 +666,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | externalEnforcer.network.sandbox.resource | string | `""` | Extended resource the attachment's device plugin allocates, requested once per sandbox Pod. Empty requests none. |
 | externalEnforcer.network.supervisor.networkAttachment | string | `""` | Multus NetworkAttachmentDefinition, as namespace/name or a name in the release namespace, attached to each supervisor as net1. Empty keeps runtimes on the supervisor Service ClusterIP. |
 | externalEnforcer.network.supervisor.resource | string | `""` | Extended resource the attachment's device plugin allocates, requested once per supervisor Pod. Empty requests none. |
+| externalEnforcer.serviceAccountName | string | `""` | ServiceAccount in `namespace` the external enforcer's Pods run as. The gateway accepts the external enforcer token only beside a pod-bound token for it (audience `openshell-enforcer`). |
 | fullnameOverride | string | `""` | Override the full generated resource name. |
 | gateway.image.digest | string | `""` | Gateway image digest. When set, this takes precedence over tag. |
 | gateway.image.pullPolicy | string | `nil` | Gateway image pull policy. Empty uses global.image.pullPolicy. |
