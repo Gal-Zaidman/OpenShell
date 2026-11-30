@@ -187,6 +187,7 @@ impl KubernetesComputeDriver {
                 workspace_storage_class: &self.config.workspace_storage_class,
                 default_runtime_class_name: &self.config.default_runtime_class_name,
                 sandbox_network: None,
+                native_network: false,
                 nameservers: &[],
                 sandbox_uid: uid,
                 sandbox_gid: gid,

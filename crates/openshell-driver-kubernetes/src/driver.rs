@@ -2368,6 +2368,7 @@ impl KubernetesComputeDriver {
                 .config
                 .external_enforcer()
                 .map(|enforcer| &enforcer.network.sandbox.network),
+            native_network: self.config.external_enforcer().is_some(),
             nameservers: self.config.sandbox_nameservers(),
             service_account_name: &self.config.service_account_name,
             ..Default::default()
@@ -2882,6 +2883,7 @@ impl KubernetesComputeDriver {
                 .config
                 .external_enforcer()
                 .map(|enforcer| &enforcer.network.sandbox.network),
+            native_network: self.config.external_enforcer().is_some(),
             nameservers: self.config.sandbox_nameservers(),
             sandbox_uid: resolved_user_id,
             sandbox_gid: resolved_group_id,
@@ -9033,6 +9035,9 @@ struct SandboxPodParams<'a> {
     /// The external enforcer's sandbox network; overrides the caller's
     /// annotation and resource.
     sandbox_network: Option<&'a crate::PodNetwork>,
+    /// Schedules the Pod only to nodes where the external enforcer is ready,
+    /// overriding the caller's value for that label.
+    native_network: bool,
     /// Workload resolvers. Empty uses the supervisor's policy DNS.
     nameservers: &'a [std::net::IpAddr],
     /// Resolved sandbox UID for supervisor `runAsUser` and env var.
@@ -9064,6 +9069,7 @@ impl Default for SandboxPodParams<'_> {
             workspace_storage_class: "",
             default_runtime_class_name: "",
             sandbox_network: None,
+            native_network: false,
             nameservers: &[],
             sandbox_uid: DEFAULT_SANDBOX_UID,
             sandbox_gid: DEFAULT_SANDBOX_UID,
@@ -9280,6 +9286,15 @@ fn sandbox_template_to_k8s_with_validated_config(
         spec.insert("tolerations".to_string(), tolerations);
     }
     apply_pod_driver_config(&mut spec, &driver_config.pod);
+    if params.native_network {
+        use crate::config::EXTERNAL_ENFORCER_READY_NODE_LABEL as READY_NODE_LABEL;
+        let node_selector = spec
+            .entry("nodeSelector".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(node_selector) = node_selector.as_object_mut() {
+            node_selector.insert(READY_NODE_LABEL.to_string(), serde_json::json!("true"));
+        }
+    }
 
     // Per-sandbox portable intent overrides the cluster-wide default. This
     // driver owns the Kubernetes-specific `hostUsers` translation.
@@ -15392,6 +15407,51 @@ mod tests {
         assert_eq!(tolerations[0]["key"], "nvidia.com/gpu");
         assert_eq!(tolerations[0]["operator"], "Exists");
         assert_eq!(tolerations[0]["effect"], "NoSchedule");
+    }
+
+    #[test]
+    fn native_network_pins_pods_to_ready_nodes() {
+        use crate::config::EXTERNAL_ENFORCER_READY_NODE_LABEL as READY_NODE_LABEL;
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "pod": {
+                    "node_selector": {
+                        READY_NODE_LABEL: "false",
+                        "accelerator": "nvidia"
+                    }
+                }
+            }))),
+            ..SandboxTemplate::default()
+        };
+        let render = |native_network| {
+            sandbox_template_to_k8s(
+                &template,
+                false,
+                &std::collections::HashMap::new(),
+                false,
+                &SandboxPodParams {
+                    native_network,
+                    ..SandboxPodParams::default()
+                },
+            )
+        };
+
+        assert_eq!(
+            render(true)["spec"]["nodeSelector"],
+            serde_json::json!({READY_NODE_LABEL: "true", "accelerator": "nvidia"})
+        );
+        assert_eq!(
+            render(false)["spec"]["nodeSelector"],
+            serde_json::json!({READY_NODE_LABEL: "false", "accelerator": "nvidia"})
+        );
+        let stock = sandbox_template_to_k8s(
+            &SandboxTemplate::default(),
+            false,
+            &std::collections::HashMap::new(),
+            false,
+            &SandboxPodParams::default(),
+        );
+        assert!(stock["spec"].get("nodeSelector").is_none());
     }
 
     #[test]

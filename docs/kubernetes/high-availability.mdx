@@ -743,7 +743,10 @@ helm install openshell ./openshell -n openshell \
 
 With `supervisor_topology: node`, the chart runs the shared supervisor as a
 DaemonSet, and each sandbox is served by the supervisor on its workload's node.
-A sandbox never moves to another node's supervisor.
+A sandbox never moves to another node's supervisor. In
+[native-network mode](/how-it-works/gateways/configuration#native-network-mode),
+the DaemonSet and every sandbox run only on nodes the enforcer labels
+`node-restriction.kubernetes.io/openshell-external-enforcer-ready=true`.
 
 ```yaml
 gatewayConfig:

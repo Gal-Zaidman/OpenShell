@@ -332,6 +332,15 @@ impl PodNetwork {
     }
 }
 
+/// Node label the external enforcer keeps at `true` on exactly the nodes
+/// where it can enforce.
+///
+/// Native-network workload Pods and node supervisors select it. With the
+/// `NodeRestriction` admission plugin, kubelets can't set labels under
+/// `node-restriction.kubernetes.io/` on their own node.
+pub const EXTERNAL_ENFORCER_READY_NODE_LABEL: &str =
+    "node-restriction.kubernetes.io/openshell-external-enforcer-ready";
+
 /// Kubernetes refuses a Pod whose `dnsConfig` names more nameservers.
 const MAX_POD_NAMESERVERS: usize = 3;
 

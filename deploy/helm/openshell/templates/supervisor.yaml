@@ -84,6 +84,17 @@ spec:
       # A stopping member announces that it is leaving, and the gateway moves
       # its instances to the remaining members before it exits.
       terminationGracePeriodSeconds: 60
+      {{- $nodeSelector := deepCopy (.Values.supervisor.nodeSelector | default dict) }}
+      {{- with (include "openshell.externalEnforcerReadyNodeLabel" .) }}
+      {{- if $node }}
+      {{- /* The Kubernetes driver schedules every workload Pod to these nodes. */}}
+      {{- $_ := set $nodeSelector . "true" }}
+      {{- end }}
+      {{- end }}
+      {{- with $nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with ($imagePullSecrets | uniq) }}
       imagePullSecrets:
         {{- range . }}
@@ -96,10 +107,6 @@ spec:
       {{- end }}
       {{- with .Values.supervisor.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.supervisor.nodeSelector }}
-      nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.supervisor.tolerations }}
