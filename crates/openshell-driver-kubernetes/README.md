@@ -460,7 +460,10 @@ runtime descriptor. `validate_configuration` enforces the mode's requirements
 in the gateway configuration reference, including the refusal of the Multus
 annotation domains, which would let a sandbox creator add a network interface
 the enforcer doesn't own. The gateway reads the mode and the
-resolvers through `ComputeDriverFactory::native_network`.
+resolvers through `ComputeDriverFactory::native_network`. The workload Pod's
+`dnsConfig` names `network.sandbox.nameservers` instead of the supervisor's policy DNS on
+`127.0.0.53`, and the launch posture check holds the Pod to them; a restart
+applies the current list.
 Each launch patches the Sandbox with the workload Pod's UID in
 `openshell.ai/sandbox-runtime-workload-uid` and the gateway's runtime
 generation in `openshell.ai/sandbox-runtime-gateway-generation`. An enforcer

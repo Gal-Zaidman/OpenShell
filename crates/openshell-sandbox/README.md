@@ -77,7 +77,7 @@ native-network mode for the sandbox's life. An external enforcer filters the
 workload's connections, so `install_workload_listener(true)` notifies only
 signals, opens, and the scheduling, priority, and resource-limit calls, the kernel creates the workload's sockets with no broker
 registration or loopback pinning, and the workload resolves through the
-provider's advertised nameservers. The DNS relay on `127.0.0.53` serves only
+driver's configured `nameservers`. The DNS relay on `127.0.0.53` serves only
 registered sockets, so it serves nothing in this mode. The broker
 doesn't refuse connections to the protected control port; the routed runtime
 listener's per-source admission bounds that exposure. The socket domain
