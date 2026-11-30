@@ -222,6 +222,7 @@ impl BackendSetup for HeldBackendSetup {
                     "test-image".into(),
                 )?,
                 vm_policy_identity: None,
+                native_network: false,
             },
             Box::new(HeldPreparedBackend(self.probe.clone())),
         ))
