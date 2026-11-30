@@ -30,7 +30,9 @@ import "options.proto";
 // pool member: its snapshots (`pool = false`) list every desired instance by
 // `sandbox_id` and `generation` only, and it reports `applied_revision` only.
 // It acknowledges each instance's enforcement through
-// `ReportSandboxConfiguration`.
+// `ReportSandboxConfiguration`. While it holds back a policy update, it may
+// accept the current `provider_env_revision` with the policy fields it already
+// accepted, so credential rotation continues.
 service SupervisorHost {
   // Host-initiated assignment stream. Only the gateway-minted supervisor and
   // enforcer tokens may call it.

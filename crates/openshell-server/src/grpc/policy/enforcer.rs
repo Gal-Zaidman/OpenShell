@@ -56,15 +56,29 @@ fn check_enforcer_request(state: &ServerState, sandbox_id: &str) -> Result<(), S
     Ok(())
 }
 
-/// Resolve the sandbox an enforcer request names by ID.
+/// Resolve the sandbox an enforcer request names by ID. The enforcer reaches
+/// only sandboxes created in native-network mode that have a runtime
+/// generation, never a stock sandbox left from before the mode was enabled.
 async fn enforcer_sandbox(state: &ServerState, sandbox_id: &str) -> Result<Sandbox, Status> {
     check_enforcer_request(state, sandbox_id)?;
-    state
+    let sandbox = state
         .store
         .get_message::<Sandbox>(sandbox_id)
         .await
         .map_err(|error| Status::internal(format!("fetch sandbox failed: {error}")))?
-        .ok_or_else(|| Status::not_found("sandbox not found"))
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    if sandbox
+        .status
+        .as_ref()
+        .and_then(|status| status.enforcer_admission.as_ref())
+        .is_none()
+    {
+        return Err(Status::permission_denied(
+            "the sandbox was not created in native-network mode",
+        ));
+    }
+    crate::compute::sandbox_runtime_generation(&sandbox).map_err(Status::failed_precondition)?;
+    Ok(sandbox)
 }
 
 /// The enforcer's accepted `provider_env_revision` for the sandbox's current
@@ -267,7 +281,19 @@ pub(super) async fn report_configuration(
             }
         })?;
     let config = sandbox_config_response(snapshot);
-    if !config.configuration_admitted || !configuration_generation_matches(&admission, &config) {
+    // While the enforcer holds back a policy update, it may still accept the
+    // current provider revision under the policy it already enforces, so
+    // credential rotation doesn't wait on an unrelated policy fix.
+    let accepted_policy = crate::compute::accepted_enforcer_admission(&sandbox)
+        .filter(|accepted| same_policy(accepted, &admission))
+        .cloned();
+    let rotation = accepted_policy
+        .filter(|_| reported == ConfigurationAdmissionState::Accepted)
+        .filter(|_| admission.provider_env_revision == config.provider_env_revision)
+        .filter(|accepted| accepted.provider_env_revision != admission.provider_env_revision);
+    if !config.configuration_admitted
+        || (rotation.is_none() && !configuration_generation_matches(&admission, &config))
+    {
         return Err(Status::aborted(
             "configuration changed or is not admitted; fetch and validate again",
         ));
@@ -297,6 +323,22 @@ pub(super) async fn report_configuration(
         // A rejected update does not undo the configuration the enforcer
         // already applies.
         let stored_admission = match crate::compute::accepted_enforcer_admission(&sandbox) {
+            Some(current) if rotation.is_some() => {
+                if !same_policy(current, &admission) {
+                    return Err(Status::aborted(
+                        "configuration changed; fetch and validate again",
+                    ));
+                }
+                SandboxConfigurationAdmission {
+                    provider_env_revision: admission.provider_env_revision,
+                    ..current.clone()
+                }
+            }
+            None if rotation.is_some() => {
+                return Err(Status::aborted(
+                    "configuration changed; fetch and validate again",
+                ));
+            }
             Some(current) if reported == ConfigurationAdmissionState::Rejected => {
                 SandboxConfigurationAdmission {
                     error: admission.error.clone(),
@@ -336,6 +378,9 @@ pub(super) async fn report_configuration(
     };
     state.sandbox_index.update_from_sandbox(&updated);
     state.sandbox_watch_bus.notify(&sandbox_id);
+    if rotation.is_some() {
+        return Ok(());
+    }
     match reported {
         ConfigurationAdmissionState::Accepted => {
             record_accepted_revision(state, &updated, admission.policy_version).await
@@ -356,6 +401,23 @@ fn check_report_generation(
         ));
     }
     Ok(())
+}
+
+fn same_policy(
+    left: &SandboxConfigurationAdmission,
+    right: &SandboxConfigurationAdmission,
+) -> bool {
+    (
+        &left.instance_id,
+        left.policy_version,
+        &left.policy_hash,
+        left.config_revision,
+    ) == (
+        &right.instance_id,
+        right.policy_version,
+        &right.policy_hash,
+        right.config_revision,
+    )
 }
 
 fn same_configuration(
@@ -1055,6 +1117,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credentials_rotate_while_a_policy_update_is_rejected() {
+        use crate::persistence::{ObjectId, ObjectName, ObjectType, ObjectWorkspace};
+        use openshell_core::proto::Provider;
+
+        let (state, _) = enforced_sandbox_with(
+            openshell_policy::restrictive_default_policy(),
+            vec!["work-github".to_string()],
+        )
+        .await;
+        state
+            .store
+            .put_message(&test_provider("work-github", "github"))
+            .await
+            .unwrap();
+        let accepted = enforcer_config(&state).await;
+        enforcer_report(&state, verdict(&accepted, Admission::Accepted))
+            .await
+            .unwrap();
+        supervisor_loaded(&state, 1).await;
+        put_revision(&state, 2, &update_policy()).await;
+        let mut rejected = verdict(&enforcer_config(&state).await, Admission::Rejected);
+        rejected.error = "rule unsupported".to_string();
+        enforcer_report(&state, rejected).await.unwrap();
+
+        let mut rotated = test_provider("work-github", "github");
+        rotated
+            .credentials
+            .insert("GITHUB_TOKEN".to_string(), "ghp-rotated".to_string());
+        state
+            .store
+            .put_if(
+                Provider::object_type(),
+                rotated.object_id(),
+                rotated.object_name(),
+                rotated.object_workspace(),
+                &rotated.encode_to_vec(),
+                None,
+                crate::persistence::WriteCondition::Unconditional,
+            )
+            .await
+            .unwrap();
+        let current = enforcer_config(&state).await;
+        assert_ne!(
+            current.provider_env_revision,
+            accepted.provider_env_revision
+        );
+
+        let mut rotation = verdict(&accepted, Admission::Accepted);
+        rotation.provider_env_revision = current.provider_env_revision;
+        enforcer_report(&state, rotation).await.unwrap();
+
+        let sandbox = stored(&state).await;
+        let admission = crate::compute::accepted_enforcer_admission(&sandbox).unwrap();
+        assert_eq!(admission.policy_version, 1);
+        assert_eq!(
+            admission.provider_env_revision,
+            current.provider_env_revision
+        );
+        assert_eq!(admission.error, "rule unsupported");
+        assert_eq!(
+            supervisor_config(&state)
+                .await
+                .enforcer_provider_env_revision,
+            current.provider_env_revision
+        );
+        assert_eq!(policy_status(&state, 2).await, (PolicyStatus::Failed, 1));
+    }
+
+    #[tokio::test]
     async fn a_supervisor_takeover_after_acceptance_is_not_held() {
         let (state, _) = enforced_sandbox().await;
         let accepted = enforcer_config(&state).await;
@@ -1118,6 +1249,64 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(report.code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn the_enforcer_reaches_only_native_network_sandboxes() {
+        let (state, _) = enforced_sandbox().await;
+        let enforcer_reads = |state: Arc<crate::ServerState>| async move {
+            let config = handle_get_sandbox_config(
+                &state,
+                as_enforcer(Request::new(GetSandboxConfigRequest {
+                    sandbox_id: SANDBOX_ID.to_string(),
+                    ..Default::default()
+                })),
+            )
+            .await
+            .unwrap_err();
+            let environment = handle_get_sandbox_provider_environment(
+                &state,
+                as_enforcer(Request::new(GetSandboxProviderEnvironmentRequest {
+                    sandbox_id: SANDBOX_ID.to_string(),
+                    supports_static_credential_bindings: true,
+                    supports_stable_placeholder_environment_keys: true,
+                })),
+            )
+            .await
+            .unwrap_err();
+            (config.code(), environment.code())
+        };
+
+        let mut stock = state
+            .store
+            .get_message::<Sandbox>(SANDBOX_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        stock.status.as_mut().unwrap().enforcer_admission = None;
+        state.store.put_message(&stock).await.unwrap();
+        assert_eq!(
+            enforcer_reads(state.clone()).await,
+            (Code::PermissionDenied, Code::PermissionDenied)
+        );
+
+        let mut ungenerated = stock;
+        ungenerated.status.as_mut().unwrap().enforcer_admission =
+            Some(SandboxConfigurationAdmission {
+                state: Admission::Pending.into(),
+                ..Default::default()
+            });
+        ungenerated
+            .metadata
+            .as_mut()
+            .unwrap()
+            .annotations
+            .remove(crate::auth::sandbox_session::RUNTIME_GENERATION_ANNOTATION);
+        state.store.put_message(&ungenerated).await.unwrap();
+        assert_eq!(
+            enforcer_reads(state).await,
+            (Code::FailedPrecondition, Code::FailedPrecondition)
+        );
     }
 
     #[tokio::test]

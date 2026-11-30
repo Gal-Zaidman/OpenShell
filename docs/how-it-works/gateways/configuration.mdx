@@ -317,7 +317,7 @@ A policy update takes effect once both the supervisor and the enforcer apply
 it; `openshell policy set --wait` waits for both and reports an enforcer
 rejection as a failed revision. After a credential
 rotation, new processes receive the rotated credentials once the enforcer
-accepts them. When the enforcer rejects an update of a running sandbox, the
+accepts them, even while it rejects a policy update. When the enforcer rejects an update of a running sandbox, the
 `DesiredConfigurationReady` condition reports `EnforcerRejected`.
 
 The enforcer runs the policy's middleware, not the supervisor. Register only
