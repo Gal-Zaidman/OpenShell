@@ -2368,6 +2368,7 @@ impl KubernetesComputeDriver {
                 .config
                 .external_enforcer()
                 .map(|enforcer| &enforcer.network.sandbox.network),
+            nameservers: self.config.sandbox_nameservers(),
             service_account_name: &self.config.service_account_name,
             ..Default::default()
         };
@@ -2881,6 +2882,7 @@ impl KubernetesComputeDriver {
                 .config
                 .external_enforcer()
                 .map(|enforcer| &enforcer.network.sandbox.network),
+            nameservers: self.config.sandbox_nameservers(),
             sandbox_uid: resolved_user_id,
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -3334,6 +3336,7 @@ impl KubernetesComputeDriver {
         uid: u32,
         gid: u32,
         sandbox_secret_name: &str,
+        nameservers: &[std::net::IpAddr],
     ) -> Result<(), KubernetesDriverError> {
         let fail = |message: &str| {
             KubernetesDriverError::Precondition(format!(
@@ -3392,10 +3395,9 @@ impl KubernetesComputeDriver {
         }
         if spec.restart_policy.as_deref() != Some("Never")
             || spec.dns_policy.as_deref() != Some("None")
-            || spec
-                .dns_config
-                .as_ref()
-                .is_none_or(|dns| dns.nameservers.as_deref() != Some(&["127.0.0.53".to_string()]))
+            || spec.dns_config.as_ref().is_none_or(|dns| {
+                dns.nameservers.as_deref() != Some(workload_resolvers(nameservers).as_slice())
+            })
         {
             return Err(fail("restart or DNS posture changed"));
         }
@@ -4198,6 +4200,7 @@ impl KubernetesComputeDriver {
             agent_uid,
             agent_gid,
             &names.sandbox_secret,
+            self.config.sandbox_nameservers(),
         )?;
         let workload_pod_uid =
             workload_pod.metadata.uid.clone().ok_or_else(|| {
@@ -5206,6 +5209,7 @@ impl KubernetesComputeDriver {
                         &init_containers,
                         &image_pull_secrets,
                         affinity.clone(),
+                        self.config.sandbox_nameservers(),
                     );
                     // A claimed warm Pod used a physical pair ID. A subsequent
                     // cold generation uses the logical Sandbox's new fences.
@@ -7398,17 +7402,21 @@ fn runtime_pod_owner(name: &str, uid: &str) -> OwnerReference {
 
 /// Pod template fields replaced when a stopped sandbox starts a new runtime
 /// generation. A null `affinity` clears the node topology's rule.
+/// `dnsConfig` follows the current gateway config, which the posture check
+/// holds the new Pod to.
 fn restart_pod_template_spec(
     volumes: &[serde_json::Value],
     init_containers: &[serde_json::Value],
     image_pull_secrets: &[String],
     affinity: Option<serde_json::Value>,
+    nameservers: &[std::net::IpAddr],
 ) -> serde_json::Value {
     serde_json::json!({
         "volumes": volumes,
         "initContainers": init_containers,
         "imagePullSecrets": image_pull_secret_refs(image_pull_secrets),
         "affinity": affinity,
+        "dnsConfig": workload_dns_config(nameservers),
     })
 }
 
@@ -8608,6 +8616,30 @@ fn sandbox_bootstrap_init_container(
     bootstrap
 }
 
+/// The supervisor's policy DNS, which the workload reaches over loopback.
+const POLICY_DNS_RESOLVER: &str = "127.0.0.53";
+
+/// The workload Pod's resolvers: `nameservers`, or the supervisor's policy
+/// DNS when empty.
+fn workload_resolvers(nameservers: &[std::net::IpAddr]) -> Vec<String> {
+    if nameservers.is_empty() {
+        vec![POLICY_DNS_RESOLVER.to_string()]
+    } else {
+        nameservers.iter().map(ToString::to_string).collect()
+    }
+}
+
+fn workload_dns_config(nameservers: &[std::net::IpAddr]) -> serde_json::Value {
+    serde_json::json!({
+        "nameservers": workload_resolvers(nameservers),
+        "options": [
+            {"name": "ndots", "value": "5"},
+            {"name": "timeout", "value": "2"},
+            {"name": "attempts", "value": "2"}
+        ]
+    })
+}
+
 /// Render the workload Pod that runs the `OpenShell` sandbox runtime.
 ///
 /// The pod receives no gateway credential or endpoint. Its non-root sandbox
@@ -8660,14 +8692,7 @@ fn apply_supervisor_sandbox_runtime_boundary(
     );
     spec.insert(
         "dnsConfig".to_string(),
-        serde_json::json!({
-            "nameservers": ["127.0.0.53"],
-            "options": [
-                {"name": "ndots", "value": "5"},
-                {"name": "timeout", "value": "2"},
-                {"name": "attempts", "value": "2"}
-            ]
-        }),
+        workload_dns_config(params.nameservers),
     );
     spec.insert(
         "securityContext".to_string(),
@@ -9008,6 +9033,8 @@ struct SandboxPodParams<'a> {
     /// The external enforcer's sandbox network; overrides the caller's
     /// annotation and resource.
     sandbox_network: Option<&'a crate::PodNetwork>,
+    /// Workload resolvers. Empty uses the supervisor's policy DNS.
+    nameservers: &'a [std::net::IpAddr],
     /// Resolved sandbox UID for supervisor `runAsUser` and env var.
     sandbox_uid: u32,
     /// Resolved sandbox GID for PVC init container operations.
@@ -9037,6 +9064,7 @@ impl Default for SandboxPodParams<'_> {
             workspace_storage_class: "",
             default_runtime_class_name: "",
             sandbox_network: None,
+            nameservers: &[],
             sandbox_uid: DEFAULT_SANDBOX_UID,
             sandbox_gid: DEFAULT_SANDBOX_UID,
             boundary_port: 5500,
@@ -14175,6 +14203,80 @@ mod tests {
         );
     }
 
+    fn admitted_workload_pod(nameservers: &[std::net::IpAddr]) -> Pod {
+        let params = SandboxPodParams {
+            default_image: "agent:latest",
+            sandbox_runtime_image: "sandbox-runtime-image:latest",
+            sandbox_id: "sandbox-123",
+            sandbox_uid: 1500,
+            sandbox_gid: 1500,
+            nameservers,
+            ..SandboxPodParams::default()
+        };
+        let template = sandbox_template_to_k8s(
+            &SandboxTemplate::default(),
+            false,
+            &std::collections::HashMap::new(),
+            true,
+            &params,
+        );
+        serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "sandbox-123-workload",
+                "uid": "pod-uid",
+                "labels": template["metadata"]["labels"],
+                "ownerReferences": [{
+                    "apiVersion": "agents.x-k8s.io/v1alpha1",
+                    "kind": SANDBOX_KIND,
+                    "name": "sandbox-123",
+                    "uid": "cr-uid",
+                    "controller": true
+                }]
+            },
+            "spec": template["spec"]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn workload_resolvers_are_the_configured_list_or_policy_dns() {
+        let resolver: std::net::IpAddr = "192.168.100.1".parse().unwrap();
+
+        for (nameservers, want) in [
+            (&[][..], serde_json::json!(["127.0.0.53"])),
+            (&[resolver][..], serde_json::json!(["192.168.100.1"])),
+        ] {
+            let pod = serde_json::to_value(admitted_workload_pod(nameservers)).unwrap();
+            assert_eq!(pod["spec"]["dnsPolicy"], "None");
+            assert_eq!(pod["spec"]["dnsConfig"]["nameservers"], want);
+        }
+    }
+
+    #[test]
+    fn posture_check_holds_the_pod_to_the_current_resolvers() {
+        let resolver: std::net::IpAddr = "192.168.100.1".parse().unwrap();
+        let check = |pod: &Pod, nameservers: &[std::net::IpAddr]| {
+            KubernetesComputeDriver::validate_capability_free_workload_pod(
+                pod,
+                "cr-uid",
+                "sandbox-123",
+                1500,
+                1500,
+                "os-sandbox-test-generation",
+                nameservers,
+            )
+        };
+
+        let loopback = admitted_workload_pod(&[]);
+        let provider = admitted_workload_pod(&[resolver]);
+        check(&loopback, &[]).unwrap();
+        check(&provider, &[resolver]).unwrap();
+        for (pod, nameservers) in [(&loopback, &[resolver][..]), (&provider, &[][..])] {
+            let error = check(pod, nameservers).unwrap_err().to_string();
+            assert!(error.contains("DNS posture changed"), "{error}");
+        }
+    }
+
     #[test]
     fn sandbox_runtime_renders_credential_free_boundary_workload() {
         let params = SandboxPodParams {
@@ -16335,12 +16437,19 @@ mod tests {
             &init_containers,
             &["os-pull-sandbox-1-gen7-0".to_string()],
             None,
+            &[],
         );
         assert_eq!(spec["volumes"], serde_json::json!(volumes));
         assert_eq!(spec["initContainers"], serde_json::json!(init_containers));
         assert_eq!(
             spec["imagePullSecrets"],
             serde_json::json!([{"name": "os-pull-sandbox-1-gen7-0"}])
+        );
+        assert_eq!(spec["dnsConfig"], workload_dns_config(&[]));
+        let resolver: std::net::IpAddr = "192.168.100.1".parse().unwrap();
+        assert_eq!(
+            restart_pod_template_spec(&[], &[], &[], None, &[resolver])["dnsConfig"],
+            workload_dns_config(&[resolver])
         );
         // The merge patch clears a node topology rule from an earlier generation.
         assert_eq!(spec.get("affinity"), Some(&serde_json::Value::Null));
@@ -16372,7 +16481,7 @@ mod tests {
                 },
             })
         );
-        let spec = restart_pod_template_spec(&[], &[], &[], Some(affinity.clone()));
+        let spec = restart_pod_template_spec(&[], &[], &[], Some(affinity.clone()), &[]);
         assert_eq!(spec["affinity"], affinity);
     }
 

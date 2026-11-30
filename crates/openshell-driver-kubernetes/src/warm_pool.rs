@@ -187,6 +187,7 @@ impl KubernetesComputeDriver {
                 workspace_storage_class: &self.config.workspace_storage_class,
                 default_runtime_class_name: &self.config.default_runtime_class_name,
                 sandbox_network: None,
+                nameservers: &[],
                 sandbox_uid: uid,
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -993,6 +994,7 @@ fn validate_pod(
         record.uid,
         record.gid,
         &record.names().sandbox_secret,
+        &[],
     )
 }
 
