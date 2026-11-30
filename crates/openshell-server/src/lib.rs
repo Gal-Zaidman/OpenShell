@@ -2668,6 +2668,9 @@ async fn build_compute_runtime(
                 })?,
             ConfiguredComputeDriver::Remote { .. } => None,
         };
+    if native_network.is_some() && !cfg!(feature = "experimental") {
+        return Err(Error::config(NATIVE_NETWORK_WITHOUT_EXPERIMENTAL));
+    }
     if native_network.is_some()
         && config.config_delivery_mode == openshell_core::config::ConfigDeliveryMode::Push
     {
@@ -2809,6 +2812,9 @@ async fn build_compute_runtime(
         .with_telemetry_compute_driver(telemetry_compute_driver)
         .with_native_network(native_network))
 }
+
+const NATIVE_NETWORK_WITHOUT_EXPERIMENTAL: &str = "external_enforcer requires a gateway \
+     built with the experimental feature";
 
 const NATIVE_NETWORK_WITH_PUSH_DELIVERY: &str = "external_enforcer requires \
      config_delivery_mode = \"poll\": the supervisor must poll for the enforcer's acceptance \
