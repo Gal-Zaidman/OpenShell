@@ -220,7 +220,9 @@ fails closed.
   replaces the `token` key of the chart-created
   `shared_supervisor.token_secret_name` Secret in `service_namespace`, which
   the supervisor Pod mounts, and names a missing Secret or a denied patch in
-  the retried error.
+  the retried error. With `external_enforcer`, a second writer delivers the
+  enforcer token the same way to `external_enforcer.token_secret_name` in
+  `external_enforcer.namespace`.
 - **Pod identity.** The driver registers
   `shared_supervisor.service_account_name`, the ServiceAccount the supervisor
   Pods run as, with the controller (`require_host_identity`). A projected

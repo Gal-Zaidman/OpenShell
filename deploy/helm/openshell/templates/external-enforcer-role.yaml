@@ -1,0 +1,39 @@
+{{- if and (include "openshell.rbacCreate" .) (include "openshell.externalEnforcer" .) }}
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "openshell.fullname" . }}-external-enforcer
+  namespace: {{ .Values.externalEnforcer.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+rules:
+  # The gateway delivers the external enforcer token it mints by replacing the
+  # token in the chart-created Secret; it creates no Secrets here.
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      - {{ include "openshell.externalEnforcerTokenSecretName" . }}
+    verbs:
+      - get
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "openshell.fullname" . }}-external-enforcer
+  namespace: {{ .Values.externalEnforcer.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "openshell.fullname" . }}-external-enforcer
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "openshell.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

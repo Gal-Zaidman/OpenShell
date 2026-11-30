@@ -76,7 +76,7 @@ use openshell_sandbox_backend::boundary_protocol::{
     generate_sandbox_tls_material,
 };
 use openshell_supervisor_control::{
-    HostAccount, InstanceSupervision, LaunchError, RecoverableInstance, RecoveryBaseline,
+    HostAccount, HostRole, InstanceSupervision, LaunchError, RecoverableInstance, RecoveryBaseline,
     RegistrationTraceContext, SandboxInstanceRegistration, SharedSupervision,
 };
 use serde::Deserialize;
@@ -1303,18 +1303,23 @@ impl KubernetesComputeDriver {
             .map(|(config, supervision)| SharedSupervisor::new(config, supervision));
         if let Some(shared) = &shared_supervisor {
             let node_topology = config.supervisor_topology == Some(SupervisorTopology::Node);
-            shared
-                .supervision()
-                .controller()
-                .require_host_identity(HostAccount {
+            let controller = shared.supervision().controller();
+            controller.require_host_identity(
+                HostRole::Supervisor,
+                HostAccount {
                     namespace: shared.config().service_namespace.clone(),
                     service_account: shared.config().service_account_name.clone(),
                     identity_required: shared.config().require_identity_token || node_topology,
-                });
+                },
+            );
             if node_topology {
-                shared.supervision().controller().bind_members_to_nodes();
+                controller.bind_members_to_nodes();
             }
-            shared.spawn_token_secret_writer(client.clone(), shutdown_rx.clone());
+            shared.spawn_token_secret_writer(
+                client.clone(),
+                shutdown_rx.clone(),
+                config.external_enforcer(),
+            );
         }
         if shared_supervisor.is_some() && !config.supervisor_otlp.is_empty() {
             warn!(
@@ -9884,6 +9889,8 @@ mod tests {
     fn external_enforcer_config(resource: Option<&str>) -> KubernetesComputeConfig {
         KubernetesComputeConfig {
             external_enforcer: Some(crate::ExternalEnforcerConfig {
+                namespace: "openshell-enforcer".to_string(),
+                token_secret_name: "enforcer-token".to_string(),
                 network: crate::ExternalEnforcerNetwork {
                     sandbox: crate::SandboxNetwork {
                         network: crate::PodNetwork {

@@ -1155,9 +1155,8 @@ fn build_authenticator_chain(state: &ServerState) -> Option<AuthenticatorChain> 
     if let Some(authority) = state.sandbox_session_jwt_authority.clone() {
         let mut supervisor =
             crate::auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone());
-        if let Some(resolver) = state.supervisor_identity_resolver.clone() {
-            supervisor =
-                supervisor.with_identity_resolver(resolver, state.supervisor_identity_required);
+        for (role, resolver, required) in &state.host_identity_resolvers {
+            supervisor = supervisor.with_identity_resolver(*role, resolver.clone(), *required);
         }
         authenticators.push(Arc::new(supervisor));
         authenticators.push(Arc::new(
@@ -1429,8 +1428,18 @@ where
                 Principal::Peer(_) if !crate::auth::method_authz::is_peer_callable(&path) => {
                     method_denied("gateway peer principals may not call this method")
                 }
-                Principal::Supervisor(_)
-                    if !crate::auth::method_authz::is_supervisor_callable(&path) =>
+                Principal::Supervisor(ref host)
+                    if host.identity.role == openshell_supervisor_control::HostRole::Enforcer
+                        && !crate::auth::method_authz::is_enforcer_callable(&path) =>
+                {
+                    method_denied(
+                        "enforcer tokens may call only the assignment stream and the enforcer's \
+                         sandbox configuration methods",
+                    )
+                }
+                Principal::Supervisor(ref host)
+                    if host.identity.role == openshell_supervisor_control::HostRole::Supervisor
+                        && !crate::auth::method_authz::is_supervisor_callable(&path) =>
                 {
                     method_denied(
                         "supervisor tokens may call only the supervisor assignment stream",
@@ -3856,6 +3865,48 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn enforcer_tokens_reach_only_the_enforcer_methods() {
+            let enforcer = Principal::Supervisor(crate::auth::principal::SupervisorPrincipal {
+                identity: openshell_supervisor_control::HostIdentity {
+                    subject: "openshell-enforcer:test".to_string(),
+                    token_id: "token".to_string(),
+                    expires_at: i64::MAX,
+                    node: None,
+                    role: openshell_supervisor_control::HostRole::Enforcer,
+                },
+            });
+            for (method, permitted) in [
+                ("/openshell.supervisor.host.v1.SupervisorHost/Attach", true),
+                ("/openshell.v1.OpenShell/GetSandboxConfig", true),
+                (
+                    "/openshell.v1.OpenShell/GetSandboxProviderEnvironment",
+                    true,
+                ),
+                ("/openshell.v1.OpenShell/ReportSandboxConfiguration", true),
+                ("/openshell.v1.OpenShell/ListSandboxes", false),
+                ("/openshell.v1.OpenShell/ConnectSupervisor", false),
+                ("/openshell.v1.OpenShell/GetProviderCredentials", false),
+                ("/openshell.v1.OpenShell/ReportPolicyStatus", false),
+                ("/openshell.v1.OpenShell/RefreshSandboxToken", false),
+                ("/openshell.v1.OpenShell/Unknown", false),
+            ] {
+                let chain = AuthenticatorChain::new(vec![Arc::new(MockAuthenticator::returning(
+                    Ok(Authentication::Accepted(enforcer.clone())),
+                ))]);
+                let (recorder, _) = PrincipalRecorder::new();
+                let response = AuthGrpcRouter::new(recorder, Some(chain), None)
+                    .call(empty_request(method))
+                    .await
+                    .unwrap();
+                if permitted {
+                    assert!(grpc_status(&response).is_none(), "{method}");
+                } else {
+                    assert_eq!(grpc_status(&response).as_deref(), Some("7"), "{method}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn supervisor_tokens_reach_only_the_assignment_stream() {
             let attach = "/openshell.supervisor.host.v1.SupervisorHost/Attach";
             let supervisor = Principal::Supervisor(crate::auth::principal::SupervisorPrincipal {
@@ -3864,6 +3915,7 @@ mod tests {
                     token_id: "token".to_string(),
                     expires_at: i64::MAX,
                     node: None,
+                    role: openshell_supervisor_control::HostRole::Supervisor,
                 },
             });
             let supervisor_chain = || {

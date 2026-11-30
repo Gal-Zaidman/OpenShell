@@ -50,6 +50,10 @@ mod session {
     /// JOSE `typ` of the supervisor token: the credential of the gateway's
     /// shared supervisor process for the assignment stream, and nothing else.
     pub const SUPERVISOR_JWT_TYPE: &str = "openshell-supervisor+jwt";
+    /// JOSE `typ` of the enforcer token: the credential of an external
+    /// enforcer host on the assignment stream and its read and acknowledgement
+    /// RPCs.
+    pub const ENFORCER_JWT_TYPE: &str = "openshell-enforcer+jwt";
     /// JOSE `typ` of a supervisor takeover grant.
     ///
     /// The grant is the gateway's authorization for one supervisor process to
@@ -70,6 +74,31 @@ mod session {
     const GATEWAY_ISSUER_PREFIX: &str = "openshell-gateway:";
     const SANDBOX_SUBJECT_PREFIX: &str = "spiffe://openshell/sandbox/";
     const SUPERVISOR_SUBJECT_PREFIX: &str = "openshell-supervisor:";
+    const ENFORCER_SUBJECT_PREFIX: &str = "openshell-enforcer:";
+
+    /// The two host token profiles: same claims and key, distinct `typ` and
+    /// subject, so neither is ever accepted as the other.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HostTokenProfile {
+        Supervisor,
+        Enforcer,
+    }
+
+    impl HostTokenProfile {
+        const fn jwt_type(self) -> &'static str {
+            match self {
+                Self::Supervisor => SUPERVISOR_JWT_TYPE,
+                Self::Enforcer => ENFORCER_JWT_TYPE,
+            }
+        }
+
+        const fn subject_prefix(self) -> &'static str {
+            match self {
+                Self::Supervisor => SUPERVISOR_SUBJECT_PREFIX,
+                Self::Enforcer => ENFORCER_SUBJECT_PREFIX,
+            }
+        }
+    }
 
     /// Canonical sandbox identity carried by both session-token profiles.
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -914,6 +943,15 @@ mod session {
             &self,
             ttl: Duration,
         ) -> Result<MintedSessionToken, SessionJwtError> {
+            self.mint_host_token(HostTokenProfile::Supervisor, ttl)
+        }
+
+        /// Mint a host token of `profile` with its own bounded lifetime.
+        pub fn mint_host_token(
+            &self,
+            profile: HostTokenProfile,
+            ttl: Duration,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
             validate_ttl(ttl)?;
             let issued_at = self.clock.now_unix_seconds();
             let expires_at =
@@ -922,7 +960,7 @@ mod session {
             let gateway_id = &self.issuer[GATEWAY_ISSUER_PREFIX.len()..];
             let claims = SupervisorClaims {
                 iss: self.issuer.clone(),
-                sub: format!("{SUPERVISOR_SUBJECT_PREFIX}{gateway_id}"),
+                sub: format!("{}{gateway_id}", profile.subject_prefix()),
                 aud: self.issuer.clone(),
                 iat: issued_at,
                 exp: expires_at,
@@ -931,7 +969,7 @@ mod session {
             };
             let mut header = Header::new(Algorithm::EdDSA);
             header.kid = Some(self.key_id.clone());
-            header.typ = Some(SUPERVISOR_JWT_TYPE.to_string());
+            header.typ = Some(profile.jwt_type().to_string());
             let token = encode(&header, &claims, &self.encoding_key)
                 .map_err(|_| SessionJwtError::SigningFailed)?;
             Ok(MintedSessionToken {
@@ -1162,20 +1200,22 @@ mod session {
         }
     }
 
-    /// A verified supervisor token.
+    /// A verified host token.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct AuthenticatedSupervisor {
-        /// `openshell-supervisor:<gateway_id>`.
+        /// `openshell-supervisor:<gateway_id>` or
+        /// `openshell-enforcer:<gateway_id>`.
         pub subject: String,
         pub token_id: Uuid,
         pub issued_at: i64,
         pub expires_at: i64,
     }
 
-    /// Strict gateway-side verifier of supervisor tokens. Accepts only the
-    /// supervisor profile signed by this gateway for this gateway.
+    /// Strict gateway-side verifier of host tokens. Accepts only its profile
+    /// signed by this gateway for this gateway.
     pub struct SupervisorJwtVerifier {
         keys: BTreeMap<String, DecodingKey>,
+        profile: HostTokenProfile,
         issuer: String,
         subject: String,
         clock: Arc<dyn JwtClock>,
@@ -1197,12 +1237,22 @@ mod session {
             keys: impl IntoIterator<Item = SessionVerificationKey>,
             clock: Arc<dyn JwtClock>,
         ) -> Result<Self, SessionJwtError> {
+            Self::for_profile(HostTokenProfile::Supervisor, gateway_id, keys, clock)
+        }
+
+        pub fn for_profile(
+            profile: HostTokenProfile,
+            gateway_id: &str,
+            keys: impl IntoIterator<Item = SessionVerificationKey>,
+            clock: Arc<dyn JwtClock>,
+        ) -> Result<Self, SessionJwtError> {
             install_crypto_provider();
             let gateway_id = validate_gateway_id(gateway_id)?;
             Ok(Self {
                 keys: parse_verification_keys(keys)?,
+                profile,
                 issuer: format!("{GATEWAY_ISSUER_PREFIX}{gateway_id}"),
-                subject: format!("{SUPERVISOR_SUBJECT_PREFIX}{gateway_id}"),
+                subject: format!("{}{gateway_id}", profile.subject_prefix()),
                 clock,
             })
         }
@@ -1211,7 +1261,7 @@ mod session {
             let claims = decode_signed::<SupervisorClaims>(
                 &self.keys,
                 token,
-                SUPERVISOR_JWT_TYPE,
+                self.profile.jwt_type(),
                 &["iss", "aud", "iat", "exp", "sub", "jti"],
             )?;
             if claims.iss != self.issuer {
@@ -1660,6 +1710,37 @@ mod tests {
             assert_eq!(authenticated.subject, "openshell-supervisor:gw-a");
             assert_eq!(authenticated.token_id, minted.token_id);
             assert_eq!(authenticated.expires_at, 1_900_000_900);
+
+            // Enforcer tokens are their own profile: neither verifier accepts
+            // the other's token.
+            let enforcer_verifier = SupervisorJwtVerifier::for_profile(
+                HostTokenProfile::Enforcer,
+                "gw-a",
+                [verification_key()],
+                Arc::new(FixedClock(1_900_000_100)),
+            )
+            .unwrap();
+            let enforcer = issuer("gw-a", 1_900_000_000)
+                .mint_host_token(
+                    HostTokenProfile::Enforcer,
+                    std::time::Duration::from_mins(15),
+                )
+                .unwrap();
+            assert_eq!(
+                enforcer_verifier
+                    .verify(enforcer.token.expose_secret())
+                    .unwrap()
+                    .subject,
+                "openshell-enforcer:gw-a"
+            );
+            assert_eq!(
+                verifier("gw-a", 1_900_000_100).verify(enforcer.token.expose_secret()),
+                Err(SessionJwtError::WrongTokenType)
+            );
+            assert_eq!(
+                enforcer_verifier.verify(minted.token.expose_secret()),
+                Err(SessionJwtError::WrongTokenType)
+            );
 
             // Another gateway's token is refused by issuer, audience, and subject.
             assert_eq!(

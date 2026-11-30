@@ -334,6 +334,13 @@ const MAX_POD_NAMESERVERS: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalEnforcerConfig {
+    /// Namespace the external enforcer runs in, distinct from the
+    /// supervisor's.
+    pub namespace: String,
+    /// Secret in `namespace` the driver keeps current with the gateway-minted
+    /// external enforcer token (key `token`), which the external enforcer
+    /// mounts.
+    pub token_secret_name: String,
     pub network: ExternalEnforcerNetwork,
 }
 
@@ -368,7 +375,17 @@ impl ExternalEnforcerConfig {
         &self.network.sandbox.nameservers
     }
 
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, shared: &SharedSupervisorConfig) -> Result<(), String> {
+        if !is_dns_label(&self.namespace) || self.namespace == shared.service_namespace {
+            return Err(
+                "external_enforcer.namespace must be a DNS label distinct from \
+                 shared_supervisor.service_namespace"
+                    .into(),
+            );
+        }
+        if !is_dns_subdomain(&self.token_secret_name) {
+            return Err("external_enforcer.token_secret_name must be a DNS subdomain name".into());
+        }
         let sandbox = &self.network.sandbox;
         sandbox
             .network
@@ -721,10 +738,12 @@ impl KubernetesComputeConfig {
         };
         // Only the node topology puts a supervisor beside each workload; the
         // external enforcer admits no inbound connections to the workload.
-        if self.supervisor_topology != Some(SupervisorTopology::Node) {
-            return Err("external_enforcer requires supervisor_topology=node".into());
-        }
-        enforcer.validate()?;
+        let shared = self
+            .shared_supervisor
+            .as_ref()
+            .filter(|_| self.supervisor_topology == Some(SupervisorTopology::Node))
+            .ok_or("external_enforcer requires supervisor_topology=node")?;
+        enforcer.validate(shared)?;
         // App endpoints require the advertised runtime address to be the Pod
         // IP, which the supervisor network attachment replaces.
         if enforcer.network.supervisor.is_some() && self.sandbox_runtime.app_listener.common.enabled
@@ -1662,6 +1681,10 @@ mod tests {
             token_secret_name = "openshell-supervisor-token"
             service_account_name = "openshell-supervisor"
 
+            [external_enforcer]
+            namespace = "openshell-enforcer"
+            token_secret_name = "openshell-enforcer-token"
+
             [external_enforcer.network.sandbox]
             network_attachment = "openshell/sandbox-vf"
             resource = "example.com/vf"
@@ -1740,6 +1763,41 @@ mod tests {
         app_listener.external_enforcer = config.external_enforcer.clone();
         let error = app_listener.validate_configuration().unwrap_err();
         assert!(error.contains("app listener"), "{error}");
+    }
+
+    #[test]
+    fn external_enforcer_runs_in_its_own_namespace_with_valid_names() {
+        let config = external_enforcer_config("");
+        let with = |change: &dyn Fn(&mut ExternalEnforcerConfig)| {
+            let mut config = config.clone();
+            change(config.external_enforcer.as_mut().unwrap());
+            config.validate_configuration()
+        };
+
+        let error = with(&|enforcer| enforcer.namespace = "openshell".to_string()).unwrap_err();
+        assert!(
+            error.contains("distinct from shared_supervisor.service_namespace"),
+            "{error}"
+        );
+        let error = with(&|enforcer| enforcer.namespace = "Not_A_Label".to_string()).unwrap_err();
+        assert!(error.contains("external_enforcer.namespace"), "{error}");
+        let error = with(&|enforcer| enforcer.token_secret_name.clear()).unwrap_err();
+        assert!(
+            error.contains("external_enforcer.token_secret_name"),
+            "{error}"
+        );
+
+        for missing in ["namespace", "token_secret_name"] {
+            let mut value = toml::Value::try_from(&config).unwrap();
+            value["external_enforcer"]
+                .as_table_mut()
+                .unwrap()
+                .remove(missing);
+            assert!(
+                value.try_into::<KubernetesComputeConfig>().is_err(),
+                "{missing} is required"
+            );
+        }
     }
 
     #[test]

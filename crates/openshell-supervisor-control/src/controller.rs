@@ -76,23 +76,47 @@ const POOL_STOP_RETENTION: Duration = Duration::from_mins(2);
 /// supervisor token that authenticated its stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostIdentity {
-    /// Subject of the supervisor token (`openshell-supervisor:<gateway_id>`).
+    /// Subject of the host token (`openshell-supervisor:<gateway_id>` or
+    /// `openshell-enforcer:<gateway_id>`).
     pub subject: String,
     /// `jti` of the supervisor token.
     pub token_id: String,
     /// `exp` of the supervisor token (Unix seconds). The gateway ends the
     /// stream when it passes; the host reconnects with a renewed token.
     pub expires_at: i64,
-    /// Node the host's identity token proves its Pod runs on.
+    /// Node a supervisor's identity token proves its Pod runs on; `None` for
+    /// an enforcer.
     pub node: Option<String>,
+    /// The role the host's token grants.
+    pub role: HostRole,
+}
+
+/// What a connected host may do, from the profile of the token that
+/// authenticated it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRole {
+    /// A shared supervisor: owns assigned instances and receives their launch
+    /// material and takeover grants.
+    Supervisor,
+    /// An external enforcer: receives the pool's desired set without launch
+    /// material and acknowledges what it enforces.
+    Enforcer,
+}
+
+impl HostRole {
+    /// Audience of the role's identity token.
+    #[must_use]
+    pub const fn identity_audience(self) -> &'static str {
+        match self {
+            Self::Supervisor => "openshell-supervisor",
+            Self::Enforcer => "openshell-enforcer",
+        }
+    }
 }
 
 /// Metadata header carrying a host's pod-bound projected `ServiceAccount`
-/// token beside its host token.
+/// token, audience [`HostRole::identity_audience`], beside its host token.
 pub const HOST_IDENTITY_TOKEN_HEADER: &str = "x-openshell-host-identity-token";
-
-/// Audience of a supervisor's identity token.
-pub const SUPERVISOR_IDENTITY_TOKEN_AUDIENCE: &str = "openshell-supervisor";
 
 /// The current supervisor token, as the gateway mints and renews it.
 ///
@@ -354,6 +378,8 @@ struct Inner {
     placement: Mutex<Option<Arc<dyn crate::coordinator::InstancePlacement>>>,
     /// Latest supervisor token the gateway minted; `None` until the first.
     credential: watch::Sender<Option<SupervisorCredential>>,
+    /// Latest enforcer token; `None` unless native-network mode mints one.
+    enforcer_credential: watch::Sender<Option<SupervisorCredential>>,
     /// Current revision of everything snapshots are derived from; 0 while
     /// uninitialized.
     revision: watch::Sender<u64>,
@@ -369,12 +395,13 @@ struct Inner {
     gateway_replicas: AtomicUsize,
     /// Set by [`SupervisorHostController::require_host_identity`].
     supervisor_account: Mutex<Option<HostAccount>>,
+    enforcer_account: Mutex<Option<HostAccount>>,
     /// Set by [`SupervisorHostController::bind_members_to_nodes`].
     members_bound_to_nodes: AtomicBool,
 }
 
 /// The Kubernetes `ServiceAccount` whose pod-bound tokens prove that a
-/// holder of a host token is one of the host's Pods.
+/// holder of a role's host token is one of that role's Pods.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostAccount {
     pub namespace: String,
@@ -428,6 +455,7 @@ impl SupervisorHostController {
                 pool: Mutex::new(Pool::new(POOL_RECOVERY_TIMEOUT_SECS)),
                 placement: Mutex::new(None),
                 credential: watch::Sender::new(None),
+                enforcer_credential: watch::Sender::new(None),
                 revision: watch::Sender::new(0),
                 membership: watch::Sender::new(0),
                 observed: Mutex::new(Observed::default()),
@@ -435,6 +463,7 @@ impl SupervisorHostController {
                 limits: Mutex::new(PoolLimits::default()),
                 gateway_replicas: AtomicUsize::new(1),
                 supervisor_account: Mutex::new(None),
+                enforcer_account: Mutex::new(None),
                 members_bound_to_nodes: AtomicBool::new(false),
             }),
         }
@@ -467,16 +496,23 @@ impl SupervisorHostController {
             .max_pool_instances(self.inner.gateway_replicas.load(Ordering::Relaxed))
     }
 
-    /// Verify host identity tokens as issued for `account`. Call it before
-    /// any host attaches.
-    pub fn require_host_identity(&self, account: HostAccount) {
-        *lock(&self.inner.supervisor_account) = Some(account);
+    fn account_slot(&self, role: HostRole) -> &Mutex<Option<HostAccount>> {
+        match role {
+            HostRole::Supervisor => &self.inner.supervisor_account,
+            HostRole::Enforcer => &self.inner.enforcer_account,
+        }
     }
 
-    /// The account supervisor identity tokens must be issued for, when set.
+    /// Verify `role`'s identity tokens as issued for `account`. Call it
+    /// before any host attaches.
+    pub fn require_host_identity(&self, role: HostRole, account: HostAccount) {
+        *lock(self.account_slot(role)) = Some(account);
+    }
+
+    /// The account `role`'s identity tokens must be issued for, when set.
     #[must_use]
-    pub fn host_account(&self) -> Option<HostAccount> {
-        lock(&self.inner.supervisor_account).clone()
+    pub fn host_account(&self, role: HostRole) -> Option<HostAccount> {
+        lock(self.account_slot(role)).clone()
     }
 
     /// Accept only supervisors whose pool member ID is the node their
@@ -526,6 +562,19 @@ impl SupervisorHostController {
     #[must_use]
     pub fn credential(&self) -> watch::Receiver<Option<SupervisorCredential>> {
         self.inner.credential.subscribe()
+    }
+
+    /// Publish a freshly minted enforcer token for delivery to the enforcer.
+    pub fn publish_enforcer_credential(&self, credential: SupervisorCredential) {
+        self.inner
+            .enforcer_credential
+            .send_replace(Some(credential));
+    }
+
+    /// The current enforcer token and every renewal after it.
+    #[must_use]
+    pub fn enforcer_credential(&self) -> watch::Receiver<Option<SupervisorCredential>> {
+        self.inner.enforcer_credential.subscribe()
     }
 
     /// The complete desired set has been derived from durable records at
@@ -1616,6 +1665,7 @@ mod tests {
             token_id: "token".to_string(),
             expires_at: i64::MAX,
             node: None,
+            role: HostRole::Supervisor,
         }
     }
 

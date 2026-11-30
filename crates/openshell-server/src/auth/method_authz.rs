@@ -129,9 +129,33 @@ pub fn is_supervisor_callable(method: &str) -> bool {
     )
 }
 
+/// Methods an external enforcer host may call with its enforcer token: the
+/// assignment stream, and the reads and acknowledgement it makes for the
+/// sandboxes it enforces. The handlers admit the enforcer only in
+/// native-network mode.
+pub const ENFORCER_METHODS: [&str; 4] = [
+    "/openshell.supervisor.host.v1.SupervisorHost/Attach",
+    "/openshell.v1.OpenShell/GetSandboxConfig",
+    "/openshell.v1.OpenShell/GetSandboxProviderEnvironment",
+    "/openshell.v1.OpenShell/ReportSandboxConfiguration",
+];
+
+/// `true` if the method is callable by an external enforcer host.
+#[must_use]
+pub fn is_enforcer_callable(method: &str) -> bool {
+    ENFORCER_METHODS.contains(&method)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enforcer_methods_exist() {
+        for path in ENFORCER_METHODS {
+            assert!(lookup(path).is_some(), "{path}");
+        }
+    }
 
     /// Every RPC path in the descriptor pool is resolvable through this
     /// delegation layer.

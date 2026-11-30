@@ -9,6 +9,7 @@ templates:
   - templates/supervisor-pdb.yaml
   - templates/supervisor-serviceaccount.yaml
   - templates/gateway-config.yaml
+  - templates/external-enforcer-role.yaml
 release:
   name: openshell
   namespace: gateway
@@ -1153,6 +1154,7 @@ tests:
     set:
       externalEnforcer: &externalEnforcer
         enabled: true
+        namespace: openshell-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -1164,11 +1166,29 @@ tests:
     asserts:
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'external_enforcer = \{ network = \{ sandbox = \{ nameservers = \["192.168.100.1"\], network_attachment = "openshell/sandbox-vf", resource = "example.com/sandbox-vf" \} \} \}'
+          pattern: 'external_enforcer = \{ namespace = "openshell-enforcer", network = \{ sandbox = \{ nameservers = \["192.168.100.1"\], network_attachment = "openshell/sandbox-vf", resource = "example.com/sandbox-vf" \} \}, token_secret_name = "openshell-external-enforcer-token" \}'
       - notMatchRegex:
           path: data["gateway.toml"]
           pattern: 'shared_supervisor = \{[^\n]*enforcer'
-  - it: requires the sandbox network
+  - it: creates the external enforcer token Secret in its namespace
+    template: templates/supervisor-token-secret.yaml
+    set:
+      externalEnforcer: *externalEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: openshell-external-enforcer-token
+        documentIndex: 1
+      - equal:
+          path: metadata.namespace
+          value: openshell-enforcer
+        documentIndex: 1
+  - it: requires the external enforcer's namespace
     template: templates/supervisor.yaml
     set:
       externalEnforcer:
@@ -1178,12 +1198,41 @@ tests:
           supervisor_topology: node
     asserts:
       - failedTemplate:
+          errorPattern: externalEnforcer.namespace is required
+  - it: requires the sandbox network
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: openshell-enforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
           errorPattern: externalEnforcer.network.sandbox.networkAttachment is required
+  - it: keeps the external enforcer out of the release namespace
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: gateway
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer.namespace must differ from the release namespace
   - it: requires the sandbox network nameservers
     template: templates/supervisor.yaml
     set:
       externalEnforcer:
         enabled: true
+        namespace: openshell-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -1210,6 +1259,7 @@ tests:
         openshell.drivers.kubernetes:
           supervisor_topology: node
           external_enforcer:
+            namespace: openshell-enforcer
     asserts:
       - failedTemplate:
           errorPattern: external_enforcer is rendered by the chart
@@ -1224,16 +1274,22 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: external_enforcer is rendered by the chart
-  - it: renders no external_enforcer table without an external enforcer
-    template: templates/gateway-config.yaml
+  - it: creates no external enforcer token Secret without an external enforcer
     set:
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: node
     asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/supervisor-token-secret.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/external-enforcer-role.yaml
       - notMatchRegex:
           path: data["gateway.toml"]
           pattern: external_enforcer
+        template: templates/gateway-config.yaml
   - it: keeps node-topology runtimes on their node and renders no disruption budget
     template: templates/supervisor-service.yaml
     set:
@@ -1309,6 +1365,7 @@ tests:
     set:
       externalEnforcer: &supervisorNetworkEnforcer
         enabled: true
+        namespace: openshell-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -1435,6 +1492,7 @@ tests:
     set:
       externalEnforcer:
         enabled: true
+        namespace: openshell-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf

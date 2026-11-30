@@ -385,6 +385,14 @@ native-network mode for every new sandbox.
 {{- end }}
 
 {{/*
+Secret in externalEnforcer.namespace that delivers the external enforcer's
+token.
+*/}}
+{{- define "openshell.externalEnforcerTokenSecretName" -}}
+{{- printf "%s-external-enforcer-token" (include "openshell.fullname" .) -}}
+{{- end }}
+
+{{/*
 A network table from externalEnforcer.network values, or empty when it names
 no attachment.
 */}}
@@ -887,7 +895,7 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{- if include "openshell.supervisorEnabled" . -}}
 {{- $_ := set $kubernetes "shared_supervisor" (dict "service_name" (include "openshell.supervisorName" .) "service_namespace" .Release.Namespace "runtime_port" 5500 "token_secret_name" (printf "%s-token" (include "openshell.supervisorName" .)) "service_account_name" (include "openshell.supervisorName" .) "require_identity_token" (.Values.supervisor.requireIdentityToken | default false)) -}}
 {{- end -}}
-{{/* The chart owns the external enforcer table. */}}
+{{/* The chart owns the external enforcer table and its token Secret. */}}
 {{- if include "openshell.externalEnforcer" . -}}
 {{- $values := .Values.externalEnforcer -}}
 {{- $networkValues := $values.network | default dict -}}
@@ -897,7 +905,7 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{- $network := dict "sandbox" $sandbox -}}
 {{- $supervisor := include "openshell.supervisorPodNetwork" . | fromYaml -}}
 {{- if $supervisor -}}{{- $_ := set $network "supervisor" $supervisor -}}{{- end -}}
-{{- $_ := set $kubernetes "external_enforcer" (dict "network" $network) -}}
+{{- $_ := set $kubernetes "external_enforcer" (dict "namespace" (get $values "namespace" | default "") "token_secret_name" (include "openshell.externalEnforcerTokenSecretName" .) "network" $network) -}}
 {{- end -}}
 {{- toYaml $kubernetes -}}
 {{- end }}
@@ -958,6 +966,12 @@ Validate chart values that Helm would otherwise accept silently.
 {{- $supervisor := get $network "supervisor" | default dict -}}
 {{- if not (include "openshell.supervisorNodeTopology" .) -}}
 {{- fail "externalEnforcer requires supervisor_topology=node; the external enforcer admits no inbound connections, so each workload needs its node's supervisor" -}}
+{{- end -}}
+{{- if not (get $enforcer "namespace") -}}
+{{- fail "externalEnforcer.namespace is required; the external enforcer runs in its own namespace" -}}
+{{- end -}}
+{{- if eq (get $enforcer "namespace") .Release.Namespace -}}
+{{- fail "externalEnforcer.namespace must differ from the release namespace, which holds the supervisor's credentials" -}}
 {{- end -}}
 {{- if not (get $sandbox "networkAttachment") -}}
 {{- fail "externalEnforcer.network.sandbox.networkAttachment is required" -}}

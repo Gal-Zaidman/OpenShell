@@ -38,10 +38,10 @@ use x509_parser::{oid_registry::OID_SIG_ED25519, prelude::FromDer, x509::Subject
 use openshell_core::SandboxSessionId;
 use openshell_core::jwt::{
     AuthenticatedSandboxSession, AuthenticatedSupervisor, CredentialEpoch,
-    GATEWAY_SESSION_JWT_TYPE, MintedSessionToken, SandboxId, SandboxLaunchAuthentication,
-    SandboxRuntimeIdentity, SessionJwtError, SessionJwtIssuer, SessionJwtVerifier,
-    SessionTokenProfile, SessionVerificationKey, SupervisorAuthBundle, SupervisorJwtVerifier,
-    SystemJwtClock,
+    GATEWAY_SESSION_JWT_TYPE, HostTokenProfile, MintedSessionToken, SandboxId,
+    SandboxLaunchAuthentication, SandboxRuntimeIdentity, SessionJwtError, SessionJwtIssuer,
+    SessionJwtVerifier, SessionTokenProfile, SessionVerificationKey, SupervisorAuthBundle,
+    SupervisorJwtVerifier, SystemJwtClock,
 };
 use openshell_core::sandbox_generation::SandboxGenerationId;
 
@@ -106,6 +106,7 @@ pub struct SandboxSessionJwtAuthority {
     issuer: SessionJwtIssuer,
     gateway_verifier: SessionJwtVerifier,
     supervisor_verifier: SupervisorJwtVerifier,
+    enforcer_verifier: SupervisorJwtVerifier,
     gateway_id: String,
     verification_keys: Vec<SessionVerificationKey>,
 }
@@ -156,12 +157,20 @@ impl SandboxSessionJwtAuthority {
         )
         .map_err(|error| error.to_string())?;
         let supervisor_verifier =
-            SupervisorJwtVerifier::new(gateway_id, verification_keys.clone(), clock)
+            SupervisorJwtVerifier::new(gateway_id, verification_keys.clone(), clock.clone())
                 .map_err(|error| error.to_string())?;
+        let enforcer_verifier = SupervisorJwtVerifier::for_profile(
+            HostTokenProfile::Enforcer,
+            gateway_id,
+            verification_keys.clone(),
+            clock,
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             issuer,
             gateway_verifier,
             supervisor_verifier,
+            enforcer_verifier,
             gateway_id: gateway_id.to_string(),
             verification_keys,
         })
@@ -301,6 +310,15 @@ impl SandboxSessionJwtAuthority {
         self.issuer.mint_supervisor_token(ttl)
     }
 
+    /// Mint the external enforcer's token for the assignment stream and its
+    /// read and acknowledgement RPCs.
+    pub fn mint_enforcer_token(
+        &self,
+        ttl: Duration,
+    ) -> Result<MintedSessionToken, SessionJwtError> {
+        self.issuer.mint_host_token(HostTokenProfile::Enforcer, ttl)
+    }
+
     /// Mint the takeover grant of one supervisor term of a shared pool
     /// instance. The caller has already advanced the sandbox's persisted
     /// credential epoch to the grant's.
@@ -317,18 +335,34 @@ impl SandboxSessionJwtAuthority {
         &self,
         token: &str,
     ) -> Result<AuthenticatedSupervisor, AuthRejection> {
-        self.supervisor_verifier.verify(token).map_err(|error| {
-            let reason = match error {
-                SessionJwtError::SubjectMismatch => AuthFailureReason::AudienceOrIssuerMismatch,
-                ref other => session_failure_reason(other),
-            };
-            AuthRejection::new(
-                AuthMechanism::SupervisorToken,
-                reason,
-                Status::unauthenticated(format!("invalid supervisor token: {error}")),
-            )
-        })
+        verify_host_token(&self.supervisor_verifier, token, "supervisor")
     }
+
+    /// Verify a presented enforcer token.
+    pub fn verify_enforcer_token(
+        &self,
+        token: &str,
+    ) -> Result<AuthenticatedSupervisor, AuthRejection> {
+        verify_host_token(&self.enforcer_verifier, token, "enforcer")
+    }
+}
+
+fn verify_host_token(
+    verifier: &SupervisorJwtVerifier,
+    token: &str,
+    kind: &str,
+) -> Result<AuthenticatedSupervisor, AuthRejection> {
+    verifier.verify(token).map_err(|error| {
+        let reason = match error {
+            SessionJwtError::SubjectMismatch => AuthFailureReason::AudienceOrIssuerMismatch,
+            ref other => session_failure_reason(other),
+        };
+        AuthRejection::new(
+            AuthMechanism::SupervisorToken,
+            reason,
+            Status::unauthenticated(format!("invalid {kind} token: {error}")),
+        )
+    })
 }
 
 /// Authenticates launch-scoped supervisor tokens and checks their identity
