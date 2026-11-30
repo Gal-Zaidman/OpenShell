@@ -24,6 +24,13 @@ import "options.proto";
 // each member only the instances it owns, and moves an instance only when its
 // owner fails or leaves. A pool host releases an instance a snapshot omits
 // without stopping its workload; only `stop_routes` stops workloads.
+//
+// In native-network mode an external enforcer also attaches, with the
+// gateway-minted enforcer token and `HostHello.enforcer` set. It is never a
+// pool member: its snapshots (`pool = false`) list every desired instance by
+// `sandbox_id` and `generation` only, and it reports `applied_revision` only.
+// It acknowledges each instance's enforcement through
+// `ReportSandboxConfiguration`.
 service SupervisorHost {
   // Dedicated warm supervisor bootstrap. The stream stays pending until its
   // physical runtime is claimed, then returns the canonical launch exactly once.
@@ -33,8 +40,8 @@ service SupervisorHost {
       auth_mode: "supervisor_registration"
     };
   }
-  // Supervisor-initiated assignment stream. Only the gateway-minted
-  // supervisor token may call it.
+  // Host-initiated assignment stream. Only the gateway-minted supervisor and
+  // enforcer tokens may call it.
   rpc Attach(stream HostMessage) returns (stream HostGatewayMessage) {
     option (openshell.options.v1.authorization) = {
       auth_mode: "supervisor"
@@ -87,6 +94,17 @@ message HostHello {
   // redials the replica that last accepted it. Hosts that predate
   // HostRedirect never set it.
   bool accepts_redirect = 4;
+  // Enforcer hosts only. The gateway rejects a hello whose resolvers don't
+  // equal the configured workload nameservers, or that is set on a supervisor
+  // token, or missing on an enforcer token.
+  EnforcerHello enforcer = 5;
+}
+
+// The external enforcer of native-network sandboxes.
+message EnforcerHello {
+  // DNS servers (IPv4 or IPv6, port 53) the enforcer answers on; the
+  // sandboxes' only resolvers.
+  repeated string workload_nameservers = 1;
 }
 
 // One member of a supervisor pool.
@@ -136,7 +154,8 @@ message AssignmentSnapshot {
   uint64 revision = 1;
   repeated SandboxInstanceAssignment instances = 2;
   // The host is a pool member: release omitted instances instead of
-  // stopping them, and stop only the routes listed in `stop_routes`.
+  // stopping them, and stop only the routes listed in `stop_routes`. False
+  // for an enforcer, which clears the enforcement of omitted instances.
   bool pool = 3;
   // Pool hosts only: routes whose sandbox is stopping or deleted; the host
   // stops their workloads if it still hosts them.

@@ -902,7 +902,7 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{- $network := dict "sandbox" $sandbox -}}
 {{- $supervisor := include "openshell.supervisorPodNetwork" . | fromYaml -}}
 {{- if $supervisor -}}{{- $_ := set $network "supervisor" $supervisor -}}{{- end -}}
-{{- $_ := set $kubernetes "external_enforcer" (dict "namespace" (get $values "namespace" | default "") "token_secret_name" (include "openshell.externalEnforcerTokenSecretName" .) "network" $network) -}}
+{{- $_ := set $kubernetes "external_enforcer" (dict "namespace" (get $values "namespace" | default "") "token_secret_name" (include "openshell.externalEnforcerTokenSecretName" .) "service_account_name" (get $values "serviceAccountName" | default "") "network" $network) -}}
 {{- end -}}
 {{- toYaml $kubernetes -}}
 {{- end }}
@@ -969,6 +969,9 @@ Validate chart values that Helm would otherwise accept silently.
 {{- end -}}
 {{- if eq (get $enforcer "namespace") .Release.Namespace -}}
 {{- fail "externalEnforcer.namespace must differ from the release namespace, which holds the supervisor's credentials" -}}
+{{- end -}}
+{{- if not (get $enforcer "serviceAccountName") -}}
+{{- fail "externalEnforcer.serviceAccountName is required; the gateway accepts the external enforcer token only beside a pod-bound token for that ServiceAccount" -}}
 {{- end -}}
 {{- if not (get $sandbox "networkAttachment") -}}
 {{- fail "externalEnforcer.network.sandbox.networkAttachment is required" -}}

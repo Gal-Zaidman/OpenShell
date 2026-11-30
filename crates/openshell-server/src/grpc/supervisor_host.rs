@@ -145,6 +145,7 @@ impl SupervisorHost for SupervisorHostService {
             return Err(Status::unavailable("gateway is shutting down"));
         }
         let state = self.state.clone();
+        let enforcer = identity.role == openshell_supervisor_control::HostRole::Enforcer;
         let (member_id, outbound) = controller
             .attach(
                 identity,
@@ -154,7 +155,7 @@ impl SupervisorHost for SupervisorHostService {
             .await?;
         let handoff = futures::stream::once(async move {
             let stopping = *state.supervisor_sessions.subscribe_shutdown().borrow();
-            stopping
+            (stopping && !enforcer)
                 .then(|| host_home(&state, &member_id, true))
                 .flatten()
                 .map(|peer_endpoint| Ok(redirect(peer_endpoint)))

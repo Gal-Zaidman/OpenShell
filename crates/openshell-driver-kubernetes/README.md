@@ -415,11 +415,13 @@ fails closed.
   `external_enforcer.namespace`.
 - **Pod identity.** The driver registers
   `shared_supervisor.service_account_name`, the ServiceAccount the supervisor
-  Pods run as, with the controller (`require_host_identity`). A projected
-  ServiceAccount token sent with a supervisor token must resolve to a live Pod
-  of that account. With `shared_supervisor.require_identity_token`, a
-  supervisor token without one is refused, so a copy of the token Secret alone
-  admits no caller. The gateway topology may omit the account, which validation
+  Pods run as, with the controller (`require_host_identity`), and with
+  `external_enforcer` its `service_account_name` in its `namespace` for the
+  enforcer. A projected ServiceAccount token sent with a host token must
+  resolve to a live Pod of its role's account. The enforcer always needs one;
+  with `shared_supervisor.require_identity_token`, or in the node topology, so
+  does a supervisor, so a copy of the token Secret alone admits no caller.
+  The gateway topology may omit the supervisor account, which validation
   refuses with the node topology or `require_identity_token`; the gateway then
   accepts the supervisor token alone and refuses a projected token.
 - **Create and start.** The driver creates a per-sandbox egress allowance

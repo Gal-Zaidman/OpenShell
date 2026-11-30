@@ -9,6 +9,14 @@ metadata:
   labels:
     {{- include "openshell.labels" . | nindent 4 }}
 rules:
+  # External enforcer identity: TokenReview authenticates its projected token,
+  # then the gateway resolves the returned pod name and UID to the live Pod.
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
   # The gateway delivers the external enforcer token it mints by replacing the
   # token in the chart-created Secret; it creates no Secrets here.
   - apiGroups:

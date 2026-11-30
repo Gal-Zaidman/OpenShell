@@ -1398,6 +1398,7 @@ async fn attach_with(
                 } else {
                     hops < REDIRECT_HOPS
                 },
+            enforcer: None,
         };
         let accepts_redirect = hello.accepts_redirect;
         let attempt_timeout = timings.attempt_timeout(unanswered);

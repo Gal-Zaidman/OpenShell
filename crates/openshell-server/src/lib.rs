@@ -1085,7 +1085,11 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
-        let roles = [openshell_supervisor_control::HostRole::Supervisor];
+        let native_network = state.compute.native_network();
+        let mut roles = vec![openshell_supervisor_control::HostRole::Supervisor];
+        if native_network.is_some() {
+            roles.push(openshell_supervisor_control::HostRole::Enforcer);
+        }
         let mut kube_client = None;
         for role in roles {
             let Some(account) = controller.host_account(role) else {
@@ -1144,7 +1148,8 @@ pub(crate) async fn run_server(
             state.supervisor_spread.clone(),
         )
         .start(shutdown_rx.clone());
-        if state.compute.native_network().is_some() {
+        if let Some(nameservers) = native_network {
+            controller.accept_enforcers(nameservers);
             let enforcer_authority = authority.clone();
             let enforcer_controller = controller.clone();
             spawn_host_token_refresh(

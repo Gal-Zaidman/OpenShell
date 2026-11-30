@@ -1283,7 +1283,7 @@ impl SupervisorPool {
         }
         let suspects = previous
             .desired
-            .iter()
+            .keys()
             .chain(owners.keys())
             .filter(|route| !desired.contains_key(*route) && !withdrawals.contains(*route))
             .cloned()
@@ -3236,7 +3236,18 @@ impl SupervisorPool {
                 })
                 .collect(),
             owners: BTreeMap::new(),
-            desired: desired.keys().cloned().collect(),
+            desired: desired
+                .iter()
+                .map(|(route, record)| {
+                    (
+                        route.clone(),
+                        openshell_supervisor_control::DesiredInstance {
+                            sandbox_id: record.payload.sandbox_id.clone(),
+                            generation: record.payload.generation.clone(),
+                        },
+                    )
+                })
+                .collect(),
             assignments,
             reports,
             expired,
@@ -4586,7 +4597,7 @@ mod tests {
         // derives the instance, its owner, and its material from the records.
         other.reconcile_once().await.unwrap();
         let view = other.controller.pool_view().unwrap();
-        assert!(view.desired.contains("rt-route-a000"));
+        assert!(view.desired.contains_key("rt-route-a000"));
         assert_eq!(view.owners["rt-route-a000"].member_id, "m1");
         assert_eq!(
             other.load_material(&record.payload).await.unwrap(),
@@ -4624,7 +4635,7 @@ mod tests {
                 .pool_view()
                 .unwrap()
                 .desired
-                .contains("rt-route-a000")
+                .contains_key("rt-route-a000")
         );
     }
 
@@ -5044,7 +5055,7 @@ mod tests {
                 .pool_view()
                 .unwrap()
                 .desired
-                .contains(&routes[count - 1])
+                .contains_key(&routes[count - 1])
         );
         (routes, pool)
     }
@@ -5086,7 +5097,7 @@ mod tests {
         // The live route stays desired and owned, so its owner is never told
         // to stop it; the withdrawn one is no longer desired.
         let view = pool.controller.pool_view().unwrap();
-        assert!(view.desired.contains(live));
+        assert!(view.desired.contains_key(live));
         assert_eq!(view.owners[live.as_str()].member_id, "m1");
         assert!(!pool.controller.stopping_routes().contains(live));
         pool.reconcile_once().await.unwrap();
@@ -5096,7 +5107,7 @@ mod tests {
                 .pool_view()
                 .unwrap()
                 .desired
-                .contains(&routes[0])
+                .contains_key(&routes[0])
         );
     }
 
@@ -5259,11 +5270,11 @@ mod tests {
         fixture.withdraw_record("rt-route-gone").await;
         pool.reconcile_once().await.unwrap();
         let view = pool.controller.pool_view().unwrap();
-        assert!(view.desired.contains("rt-route-live"));
+        assert!(view.desired.contains_key("rt-route-live"));
         assert!(view.owners.contains_key("rt-route-live"));
         assert!(!pool.controller.stopping_routes().contains("rt-route-live"));
         // The confirmed withdrawal still stops its instance.
-        assert!(!view.desired.contains("rt-route-gone"));
+        assert!(!view.desired.contains_key("rt-route-gone"));
         assert!(pool.controller.stopping_routes().contains("rt-route-gone"));
     }
 

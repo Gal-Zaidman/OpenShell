@@ -9,6 +9,7 @@ server:
 externalEnforcer:
   enabled: true
   namespace: openshell-enforcer
+  serviceAccountName: external-enforcer
   network:
     sandbox:
       networkAttachment: openshell-sandboxes/sandbox-vf

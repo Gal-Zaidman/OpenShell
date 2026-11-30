@@ -60,6 +60,15 @@ re-implementing the control contracts.
   replica on its ring below an even share of supervisors, counting placements
   the records do not show yet. A host follows at most two redirects in a row.
   Replicas place hosts without coordinating, so the spread is best effort.
+  In native-network mode (`accept_enforcers`) an external enforcer attaches
+  with the enforcer token (`HostRole::Enforcer`), its identity token, and an
+  `EnforcerHello` that must declare exactly the configured workload
+  nameservers;
+  `proto/supervisor_host.proto` defines its snapshots and reports. Enforcer
+  sessions live in their own map, are never redirected, and supersede only
+  enforcer sessions of the same member ID. A snapshot is sent only once a view
+  was listed after the stream attached, so a view older than the stream never
+  clears a generation another replica just published.
 - `pool_timing`: the timing contract between pool hosts and the gateway: the
   15 s membership TTL, the 2 s record refresh, 1 s heartbeats, host silence
   detection and bounded reconnect attempts, and `reconnect_budget`, the worst
@@ -92,8 +101,8 @@ re-implementing the control contracts.
   that has not reconciled to the assignment yet is degraded, and only a host
   that reconciled past it without hosting the instance, hosts it for another
   sandbox, or reports it ended makes it unavailable.
-- `credential`: `deliver_credentials` delivers the current supervisor token
-  and every renewal through the driver's operation, retrying a failed
+- `credential`: `deliver_credentials` delivers the current supervisor or
+  enforcer token and every renewal through the driver's operation, retrying a failed
   delivery until it succeeds or a newer token supersedes it.
 - `proto`: the private wire protocol, generated in `openshell-core`.
 

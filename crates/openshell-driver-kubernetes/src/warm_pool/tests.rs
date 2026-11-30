@@ -1273,11 +1273,15 @@ fn mark_prepared_ready(driver: &KubernetesComputeDriver, prepared: &[WarmRuntime
                 takeover: None,
             },
         );
-        view.desired.insert(route.clone());
-        view.assignments.insert(
+        let assignment = prepared.registration.to_assignment().unwrap();
+        view.desired.insert(
             route.clone(),
-            prepared.registration.to_assignment().unwrap(),
+            openshell_supervisor_control::DesiredInstance {
+                sandbox_id: assignment.sandbox_id.clone(),
+                generation: assignment.generation.clone(),
+            },
         );
+        view.assignments.insert(route.clone(), assignment);
         view.reports.insert(
             route.clone(),
             openshell_supervisor_control::proto::SandboxInstanceStatus {

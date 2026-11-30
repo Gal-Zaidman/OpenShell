@@ -42,10 +42,10 @@ pub mod proto {
 }
 
 pub use controller::{
-    AssignmentError, ConnectedMember, HOST_IDENTITY_TOKEN_HEADER, HostAccount, HostIdentity,
-    HostRole, InstanceOwner, MemberReport, MemberView, ObservedInstance, POOL_HEARTBEAT_INTERVAL,
-    POOL_RECOVERY_TIMEOUT_RANGE, POOL_RECOVERY_TIMEOUT_SECS, PoolView, SupervisorCredential,
-    SupervisorHostController,
+    AssignmentError, ConnectedMember, DesiredInstance, HOST_IDENTITY_TOKEN_HEADER, HostAccount,
+    HostIdentity, HostRole, InstanceOwner, MemberReport, MemberView, ObservedInstance,
+    POOL_HEARTBEAT_INTERVAL, POOL_RECOVERY_TIMEOUT_RANGE, POOL_RECOVERY_TIMEOUT_SECS, PoolView,
+    SupervisorCredential, SupervisorHostController,
 };
 pub use coordinator::{
     ActivationRequest, InstancePlacement, InstanceSupervision, LaunchError, PendingWarmClaim,
