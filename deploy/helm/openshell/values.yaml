@@ -192,6 +192,10 @@ supervisor:
 externalEnforcer:
   # -- Run new sandboxes in native-network mode under an external enforcer.
   enabled: false
+  # -- Existing namespace the external enforcer runs in, distinct from the
+  # release namespace. The chart creates the external enforcer's token Secret
+  # and the gateway's Role there.
+  namespace: ""
   network:
     # The only network of every new sandbox Pod.
     sandbox:

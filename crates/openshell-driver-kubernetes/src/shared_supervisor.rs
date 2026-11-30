@@ -25,7 +25,7 @@ use kube::core::DynamicObject;
 use openshell_supervisor_control::{SharedSupervision, SupervisorCredential, deliver_credentials};
 use tracing::info;
 
-use crate::config::{SharedSupervisorConfig, SupervisorTopology};
+use crate::config::{ExternalEnforcerConfig, SharedSupervisorConfig, SupervisorTopology};
 use crate::driver::KubernetesDriverError;
 
 /// Supervisor placement of the current generation; absent means a dedicated
@@ -127,26 +127,41 @@ impl SharedSupervisor {
         }
     }
 
-    /// Keep the supervisor token Secret current with every token the gateway
-    /// publishes, until shutdown. The Secret itself is deployment packaging
-    /// (the chart creates it empty); the driver only replaces its token.
+    /// Keep the supervisor token Secret, and the external enforcer's token
+    /// Secret when configured, current with every token the gateway
+    /// publishes, until shutdown. The Secrets themselves are deployment
+    /// packaging (the chart creates them empty); the driver only replaces
+    /// their tokens.
     pub fn spawn_token_secret_writer(
         &self,
         client: kube::Client,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        external_enforcer: Option<&ExternalEnforcerConfig>,
     ) {
-        let secrets = Api::<Secret>::namespaced(client, &self.config.service_namespace);
-        let name = self.config.token_secret_name.clone();
-        tokio::spawn(deliver_credentials(
+        let mut writers = vec![(
+            Api::<Secret>::namespaced(client.clone(), &self.config.service_namespace),
+            self.config.token_secret_name.clone(),
             self.supervision.credentials(),
-            shutdown_rx,
-            TOKEN_WRITE_RETRY,
-            move |credential| {
-                let secrets = secrets.clone();
-                let name = name.clone();
-                async move { write_token_secret(&secrets, &name, &credential).await }
-            },
-        ));
+        )];
+        if let Some(enforcer) = external_enforcer {
+            writers.push((
+                Api::<Secret>::namespaced(client, &enforcer.namespace),
+                enforcer.token_secret_name.clone(),
+                self.supervision.enforcer_credentials(),
+            ));
+        }
+        for (secrets, name, credentials) in writers {
+            tokio::spawn(deliver_credentials(
+                credentials,
+                shutdown_rx.clone(),
+                TOKEN_WRITE_RETRY,
+                move |credential| {
+                    let secrets = secrets.clone();
+                    let name = name.clone();
+                    async move { write_token_secret(&secrets, &name, &credential).await }
+                },
+            ));
+        }
     }
 
     pub fn config(&self) -> &SharedSupervisorConfig {
@@ -185,19 +200,19 @@ async fn write_token_secret(
         .await
         .map_err(|error| match &error {
             kube::Error::Api(response) if response.code == 404 => format!(
-                "the supervisor token Secret {name} does not exist; the chart creates it, \
-                 restore it (helm upgrade) so the shared supervisor can authenticate"
+                "the token Secret {name} does not exist; the chart creates it, restore it \
+                 (helm upgrade) so its host can authenticate"
             ),
             kube::Error::Api(response) if response.code == 403 => format!(
-                "the gateway may not patch the supervisor token Secret {name}; check the \
+                "the gateway may not patch the token Secret {name}; check the \
                  chart's gateway Role"
             ),
-            _ => format!("failed to write the supervisor token Secret {name}: {error}"),
+            _ => format!("failed to write the token Secret {name}: {error}"),
         })?;
     info!(
         secret = %name,
         expires_at = credential.expires_at,
-        "wrote the supervisor token Secret"
+        "wrote the host token Secret"
     );
     Ok(())
 }

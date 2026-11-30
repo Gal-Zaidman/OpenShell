@@ -259,18 +259,25 @@ fn spawn_gateway_extension_token_refresh(
     });
 }
 
-/// Mint the shared supervisor's token and renew it at half its lifetime so
-/// the delivered copy is never close to expiry when the supervisor restarts
-/// or reconnects. Minting failures are logged and retried shortly.
-fn spawn_supervisor_token_refresh(
-    authority: Arc<auth::sandbox_jwt::SandboxSessionJwtAuthority>,
+/// Mint a host token and renew it at half its lifetime so the delivered copy
+/// is never close to expiry when the host restarts or reconnects. Minting
+/// failures are logged and retried shortly.
+fn spawn_host_token_refresh(
+    role: &'static str,
     ttl: Duration,
-    controller: openshell_supervisor_control::SupervisorHostController,
+    mint: impl Fn(
+        Duration,
+    ) -> std::result::Result<
+        openshell_core::jwt::MintedSessionToken,
+        openshell_core::jwt::SessionJwtError,
+    > + Send
+    + 'static,
+    publish: impl Fn(openshell_supervisor_control::SupervisorCredential) + Send + 'static,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         loop {
-            let delay = match authority.mint_supervisor_token(ttl) {
+            let delay = match mint(ttl) {
                 Ok(minted) => {
                     let remaining = minted.expires_at.saturating_sub(
                         i64::try_from(
@@ -280,17 +287,15 @@ fn spawn_supervisor_token_refresh(
                         )
                         .unwrap_or(i64::MAX),
                     );
-                    controller.publish_credential(
-                        openshell_supervisor_control::SupervisorCredential {
-                            token: minted.token,
-                            expires_at: minted.expires_at,
-                        },
-                    );
+                    publish(openshell_supervisor_control::SupervisorCredential {
+                        token: minted.token,
+                        expires_at: minted.expires_at,
+                    });
                     Duration::from_secs(u64::try_from(remaining).unwrap_or(0) / 2)
                         .max(Duration::from_secs(1))
                 }
                 Err(error) => {
-                    warn!(%error, "failed to mint the supervisor token; retrying");
+                    warn!(%error, role, "failed to mint the host token; retrying");
                     Duration::from_secs(10)
                 }
             };
@@ -430,9 +435,14 @@ pub struct ServerState {
     /// Optional K8s `ServiceAccount` authenticator for gateway peer RPCs.
     pub peer_authenticator: Option<Arc<auth::peer::PeerServiceAccountAuthenticator>>,
 
-    /// Authenticates the shared supervisor's tokens. Without it every
-    /// supervisor token is refused.
-    pub supervisor_authenticator: Option<Arc<auth::supervisor_token::SupervisorTokenAuthenticator>>,
+    /// Resolves each host role's identity tokens, and whether the role's
+    /// host tokens are refused without one. Without a resolver, supervisor
+    /// tokens are accepted alone and enforcer tokens are refused.
+    pub host_identity_resolvers: Vec<(
+        openshell_supervisor_control::HostRole,
+        Arc<auth::peer::CachingGatewayPeerResolver>,
+        bool,
+    )>,
 
     /// Credentials that have recently logged on, so each records one
     /// authentication success rather than one per request.
@@ -727,7 +737,7 @@ impl ServerState {
             compute_driver_authenticator: None,
             dedicated_warm_pool: None,
             peer_authenticator: None,
-            supervisor_authenticator: None,
+            host_identity_resolvers: Vec::new(),
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
             provider_token_rate_limiter,
@@ -1075,39 +1085,55 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
-        if let Some(account) = controller.host_account() {
-            let client = kube::Client::try_default().await.map_err(|error| {
-                Error::config(format!(
-                    "shared supervisors prove their Pod with Kubernetes TokenReview, but the \
-                     in-cluster client failed: {error}"
-                ))
-            })?;
+        let roles = [openshell_supervisor_control::HostRole::Supervisor];
+        let mut kube_client = None;
+        for role in roles {
+            let Some(account) = controller.host_account(role) else {
+                // Without an account, supervisors attach on their host token
+                // alone; the node topology needs each Pod's identity.
+                if role == openshell_supervisor_control::HostRole::Supervisor
+                    && !controller.members_bound_to_nodes()
+                {
+                    continue;
+                }
+                return Err(Error::config(format!(
+                    "the compute driver registered no ServiceAccount for {role:?} hosts, whose \
+                     pod-bound tokens prove their identity"
+                )));
+            };
+            let client = if let Some(client) = &kube_client {
+                kube::Client::clone(client)
+            } else {
+                let client = kube::Client::try_default().await.map_err(|error| {
+                    Error::config(format!(
+                        "shared supervisor hosts prove their Pod with Kubernetes TokenReview, \
+                         but the in-cluster client failed: {error}"
+                    ))
+                })?;
+                kube_client.insert(client).clone()
+            };
             let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
                 client,
                 &account.namespace,
-                openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
+                role.identity_audience().to_string(),
                 account.service_account.clone(),
                 Vec::new(),
             ));
-            let resolver = Arc::new(auth::peer::CachingGatewayPeerResolver::new(
-                resolver,
-                auth::peer::peer_token_cache_ttl_from_env(),
-            ));
-            state.supervisor_authenticator = Some(Arc::new(
-                auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
-                    .with_identity_resolver(resolver, account.identity_required),
+            state.host_identity_resolvers.push((
+                role,
+                Arc::new(auth::peer::CachingGatewayPeerResolver::new(
+                    resolver,
+                    auth::peer::peer_token_cache_ttl_from_env(),
+                )),
+                account.identity_required,
             ));
             info!(
+                ?role,
                 namespace = %account.namespace,
                 service_account = %account.service_account,
                 required = account.identity_required,
-                "supervisor identity verification enabled"
+                "host identity verification enabled"
             );
-        } else if controller.members_bound_to_nodes() {
-            return Err(Error::config(
-                "the node supervisor topology proves each supervisor's node with its pod-bound \
-                 token, but the compute driver registered no ServiceAccount for shared supervisors",
-            ));
         }
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
@@ -1118,7 +1144,25 @@ pub(crate) async fn run_server(
             state.supervisor_spread.clone(),
         )
         .start(shutdown_rx.clone());
-        spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
+        if state.compute.native_network().is_some() {
+            let enforcer_authority = authority.clone();
+            let enforcer_controller = controller.clone();
+            spawn_host_token_refresh(
+                "enforcer",
+                ttl,
+                move |ttl| enforcer_authority.mint_enforcer_token(ttl),
+                move |credential| enforcer_controller.publish_enforcer_credential(credential),
+                shutdown_rx.clone(),
+            );
+        }
+        let supervisor_controller = controller.clone();
+        spawn_host_token_refresh(
+            "supervisor",
+            ttl,
+            move |ttl| authority.mint_supervisor_token(ttl),
+            move |credential| supervisor_controller.publish_credential(credential),
+            shutdown_rx.clone(),
+        );
     }
 
     if let Some(supervision) = state.compute.dedicated_warm_supervision() {

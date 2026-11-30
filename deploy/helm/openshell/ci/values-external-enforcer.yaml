@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Render-only overlay for native-network mode. Running it needs an external
+# enforcer on the sandbox network.
+server:
+  sandboxNamespace: openshell-sandboxes
+
+externalEnforcer:
+  enabled: true
+  namespace: openshell-enforcer
+  network:
+    sandbox:
+      networkAttachment: openshell-sandboxes/sandbox-vf
+      resource: example.com/sandbox-vf
+      nameservers: ["192.168.100.1"]
+    supervisor:
+      networkAttachment: openshell/supervisor-vf
+      resource: example.com/supervisor-vf
+
+gatewayConfig:
+  openshell.gateway:
+    config_delivery_mode: poll
+  openshell.drivers.kubernetes:
+    supervisor_topology: node

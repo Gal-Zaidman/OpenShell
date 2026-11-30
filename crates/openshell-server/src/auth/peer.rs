@@ -310,6 +310,13 @@ pub struct CachingGatewayPeerResolver {
     entries: Mutex<HashMap<String, CachedPeerIdentity>>,
 }
 
+impl std::fmt::Debug for CachingGatewayPeerResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachingGatewayPeerResolver")
+            .finish_non_exhaustive()
+    }
+}
+
 impl CachingGatewayPeerResolver {
     pub fn new(inner: Arc<dyn GatewayPeerIdentityResolver>, ttl: Duration) -> Self {
         Self {

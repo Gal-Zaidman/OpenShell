@@ -787,6 +787,13 @@ impl SharedSupervision {
         Ok(activated)
     }
 
+    /// The current enforcer token and every renewal after it; never set
+    /// unless the deployment runs in native-network mode.
+    #[must_use]
+    pub fn enforcer_credentials(&self) -> watch::Receiver<Option<SupervisorCredential>> {
+        self.controller.enforcer_credential()
+    }
+
     /// Register a generation's sandbox instance: validate `registration`,
     /// persist its encoded launch material through `persist`, and only then
     /// assign the instance so the host starts it. The launch material is

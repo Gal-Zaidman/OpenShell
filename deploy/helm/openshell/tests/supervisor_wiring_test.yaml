@@ -4,6 +4,7 @@ suite: supervisor gateway wiring
 templates:
   - templates/certgen.yaml
   - templates/peer-role.yaml
+  - templates/external-enforcer-role.yaml
   - templates/statefulset.yaml
   - templates/gateway-config.yaml
 release:
@@ -94,6 +95,7 @@ tests:
     set:
       externalEnforcer:
         enabled: true
+        namespace: openshell-enforcer
         network:
           sandbox:
             networkAttachment: openshell/sandbox-vf
@@ -151,6 +153,41 @@ tests:
               - get
               - patch
         documentIndex: 0
+  - it: lets the gateway replace the external enforcer token in its namespace
+    template: templates/external-enforcer-role.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: openshell-enforcer
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: openshell-enforcer
+        documentIndex: 0
+      - equal:
+          path: rules
+          value:
+            - apiGroups:
+                - ""
+              resources:
+                - secrets
+              resourceNames:
+                - openshell-external-enforcer-token
+              verbs:
+                - get
+                - patch
+        documentIndex: 0
+      - equal:
+          path: subjects[0].namespace
+          value: gateway
+        documentIndex: 1
   - it: grants no supervisor Secret access without the topology
     template: templates/peer-role.yaml
     asserts:
