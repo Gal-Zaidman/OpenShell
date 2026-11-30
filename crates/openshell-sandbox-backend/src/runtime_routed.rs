@@ -530,7 +530,13 @@ impl FreeSlots {
 
 impl Drop for FreeSlot {
     fn drop(&mut self) {
-        lock(&self.slots.taken).remove(&self.source);
+        let mut taken = lock(&self.slots.taken);
+        taken.remove(&self.source);
+        // Half the cap re-arms the warning, so a listener that stays
+        // saturated warns once per episode rather than per handshake.
+        if taken.len() <= MAX_FREE_SLOTS / 2 {
+            self.slots.exhausted_warned.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1147,5 +1153,9 @@ mod tests {
         assert!(admit(&free, &shared, source(bound + 1)).is_none());
         drop((held, fallback));
         assert!(lock(&free.taken).is_empty());
+        assert!(
+            !free.exhausted_warned.load(Ordering::Relaxed),
+            "draining the free slots re-arms the warning"
+        );
     }
 }
