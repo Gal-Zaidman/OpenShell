@@ -436,6 +436,29 @@ for `nvidia.com/gpu` and requests the configured GPU count in the workload spec.
 When no count is set, the driver requests one GPU resource. The sandbox image
 must provide the user-space libraries needed by the agent workload.
 
+## External Enforcer
+
+`external_enforcer` selects native-network mode and owns the only Multus
+networks the driver attaches, so no setting attaches a sandbox to a network
+that bypasses both the supervisor and an enforcer.
+`external_enforcer.network.sandbox` sets `v1.multus-cni.io/default-network`
+on every new workload Pod, overriding any caller annotation. When `resource` is
+set, the
+agent container requests and limits `1` of it, and resource admission accepts
+it next to `nvidia.com/gpu` at create and at reconcile. Reconcile suspends
+stored sandboxes that request a resource the config no longer names. Restarts
+reuse the stored template. See
+[gateway configuration](../../docs/how-it-works/gateways/configuration.mdx#kubernetes)
+for operator requirements.
+
+In native-network mode `provision()` writes the resource claim
+`openshell.native_network = "true"` into both the boundary config and the
+runtime descriptor. `validate_configuration` enforces the mode's requirements
+in the gateway configuration reference, including the refusal of the Multus
+annotation domains, which would let a sandbox creator add a network interface
+the enforcer doesn't own. The gateway reads the mode and the
+resolvers through `ComputeDriverFactory::native_network`.
+
 ## Driver Config
 
 Following RFC 0006, this driver accepts the selected
@@ -474,7 +497,9 @@ Resource keys use native Kubernetes resource names and quantity strings. The
 parser renders the keys listed above and rejects unknown fields.
 `pod.runtime_class_name` maps to PodSpec `runtimeClassName` and overrides the
 driver's configured `default_runtime_class_name`; the typed public
-`SandboxTemplate.runtime_class_name` still takes precedence when set. Use the
+`SandboxTemplate.runtime_class_name` still takes precedence when set.
+The driver overrides any `containers.agent.resources` value for
+`external_enforcer.network.sandbox.resource` with `1`. Use the
 public `--gpu` flag for the default GPU request, pass a count to `--gpu` for
 counted GPU requests, and use `driver_config` only for additional driver-owned
 resource details.

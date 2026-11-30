@@ -2189,6 +2189,10 @@ impl KubernetesComputeDriver {
             default_image: &self.config.default_image,
             image_pull_secrets: &self.config.image_pull_secrets,
             default_runtime_class_name: &self.config.default_runtime_class_name,
+            sandbox_network: self
+                .config
+                .external_enforcer()
+                .map(|enforcer| &enforcer.network.sandbox.network),
             service_account_name: &self.config.service_account_name,
             ..Default::default()
         };
@@ -2201,6 +2205,7 @@ impl KubernetesComputeDriver {
             &namespace,
             &rendered["spec"]["podTemplate"]["spec"],
             params.sandbox_secret_name,
+            self.config.sandbox_network_resource(),
         )
         .await
     }
@@ -2245,6 +2250,7 @@ impl KubernetesComputeDriver {
             namespace,
             spec,
             private_secret,
+            self.config.sandbox_network_resource(),
         )
         .await?;
         if actual != expected {
@@ -2688,6 +2694,10 @@ impl KubernetesComputeDriver {
             workspace_default_storage_size: &self.config.workspace_default_storage_size,
             workspace_storage_class: &self.config.workspace_storage_class,
             default_runtime_class_name: &self.config.default_runtime_class_name,
+            sandbox_network: self
+                .config
+                .external_enforcer()
+                .map(|enforcer| &enforcer.network.sandbox.network),
             sandbox_uid: resolved_user_id,
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -3980,6 +3990,7 @@ impl KubernetesComputeDriver {
             host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
             workload_identity,
             child_env,
+            native_network: self.config.external_enforcer().is_some(),
         }
         .provision()
         .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
@@ -8128,6 +8139,9 @@ struct SandboxPodParams<'a> {
     workspace_default_storage_size: &'a str,
     workspace_storage_class: &'a str,
     default_runtime_class_name: &'a str,
+    /// The external enforcer's sandbox network; overrides the caller's
+    /// annotation and resource.
+    sandbox_network: Option<&'a crate::PodNetwork>,
     /// Resolved sandbox UID for supervisor `runAsUser` and env var.
     sandbox_uid: u32,
     /// Resolved sandbox GID for PVC init container operations.
@@ -8137,6 +8151,9 @@ struct SandboxPodParams<'a> {
     /// Immutable Secret name for this workload Pod generation.
     sandbox_secret_name: &'a str,
 }
+
+/// Multus replaces the Pod's cluster network with this attachment.
+const MULTUS_DEFAULT_NETWORK_ANNOTATION: &str = "v1.multus-cni.io/default-network";
 
 impl Default for SandboxPodParams<'_> {
     fn default() -> Self {
@@ -8152,6 +8169,7 @@ impl Default for SandboxPodParams<'_> {
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE,
             workspace_storage_class: "",
             default_runtime_class_name: "",
+            sandbox_network: None,
             sandbox_uid: DEFAULT_SANDBOX_UID,
             sandbox_gid: DEFAULT_SANDBOX_UID,
             boundary_port: 5500,
@@ -8331,6 +8349,12 @@ fn sandbox_template_to_k8s_with_validated_config(
             serde_json::Value::String(params.sandbox_id.to_string()),
         );
     }
+    if let Some(network) = params.sandbox_network {
+        pod_annotations.insert(
+            MULTUS_DEFAULT_NETWORK_ANNOTATION.to_string(),
+            serde_json::json!(network.network_attachment),
+        );
+    }
     if !pod_annotations.is_empty() {
         metadata.insert(
             "annotations".to_string(),
@@ -8441,6 +8465,17 @@ fn sandbox_template_to_k8s_with_validated_config(
         container.insert("resources".to_string(), resources);
     }
     apply_agent_driver_resources(&mut container, &driver_config.containers.agent.resources);
+    if let Some(resource) = params.sandbox_network.and_then(|n| n.resource.as_deref()) {
+        let resources = container
+            .entry("resources".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        for section in ["requests", "limits"] {
+            if !resources[section].is_object() {
+                resources[section] = serde_json::json!({});
+            }
+            resources[section][resource] = serde_json::json!("1");
+        }
+    }
     spec.insert(
         "containers".to_string(),
         serde_json::Value::Array(vec![serde_json::Value::Object(container)]),
@@ -9635,6 +9670,92 @@ mod tests {
         );
     }
 
+    fn external_enforcer_config(resource: Option<&str>) -> KubernetesComputeConfig {
+        KubernetesComputeConfig {
+            external_enforcer: Some(crate::ExternalEnforcerConfig {
+                network: crate::ExternalEnforcerNetwork {
+                    sandbox: crate::SandboxNetwork {
+                        network: crate::PodNetwork {
+                            network_attachment: "net".to_string(),
+                            resource: resource.map(str::to_string),
+                        },
+                        nameservers: vec![std::net::IpAddr::from([192, 168, 100, 1])],
+                    },
+                },
+            }),
+            ..KubernetesComputeConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_accepts_only_the_configured_sandbox_network_resource() {
+        let network_config = || external_enforcer_config(Some("example.com/vf"));
+        let sandbox = Sandbox {
+            workspace: "team-a".into(),
+            name: "networked".into(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image: "test".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        KubernetesComputeDriver::new_for_test(network_config())
+            .admit_requested_resources(&sandbox)
+            .await
+            .expect("create admits the configured resource");
+
+        let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+            SANDBOX_GROUP,
+            SANDBOX_VERSION_V1BETA1,
+            SANDBOX_KIND,
+        ));
+        let mut stored = DynamicObject::new("networked", &resource);
+        stored.metadata.namespace = Some("openshell".to_string());
+        stored.metadata.labels = Some(BTreeMap::from([
+            (LABEL_SANDBOX_ID.to_string(), "sandbox-id".to_string()),
+            (LABEL_SANDBOX_WORKSPACE.to_string(), "team-a".to_string()),
+        ]));
+        stored.metadata.annotations = Some(BTreeMap::from([
+            (
+                crate::resource_admission::CONFIG_USED.to_string(),
+                "false".to_string(),
+            ),
+            (
+                crate::resource_admission::IDENTITIES.to_string(),
+                "{}".to_string(),
+            ),
+        ]));
+        stored.data = serde_json::json!({
+            "spec": {
+                "podTemplate": {
+                    "spec": {
+                        "automountServiceAccountToken": false,
+                        "containers": [{
+                            "name": "agent",
+                            "resources": {"limits": {"example.com/vf": "1"}}
+                        }],
+                        "volumes": [{
+                            "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
+                            "secret": {"secretName": "os-sandbox-sandbox-id-generation"}
+                        }]
+                    }
+                }
+            }
+        });
+        KubernetesComputeDriver::new_for_test(network_config())
+            .admit_stored_resources(&stored)
+            .await
+            .expect("reconcile admits the configured resource");
+        let error = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default())
+            .admit_stored_resources(&stored)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    }
+
     #[tokio::test]
     async fn admission_revalidates_stopped_sandbox_without_runtime_generation() {
         let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
@@ -10037,6 +10158,7 @@ mod tests {
             )
             .unwrap(),
             child_env: std::collections::HashMap::new(),
+            native_network: false,
         }
         .provision()
         .unwrap();
@@ -13748,6 +13870,92 @@ mod tests {
         assert_eq!(tolerations[0]["key"], "nvidia.com/gpu");
         assert_eq!(tolerations[0]["operator"], "Exists");
         assert_eq!(tolerations[0]["effect"], "NoSchedule");
+    }
+
+    #[test]
+    fn sandbox_network_sets_the_default_network_and_overrides_the_device_request() {
+        let template = SandboxTemplate {
+            platform_config: Some(json_struct(serde_json::json!({
+                "annotations": {MULTUS_DEFAULT_NETWORK_ANNOTATION: "caller/other"}
+            }))),
+            driver_config: Some(json_struct(serde_json::json!({
+                "containers": {"agent": {"resources": {
+                    "requests": {"example.com/vf": "4", "cpu": "1"},
+                    "limits": {"example.com/vf": "4"}
+                }}}
+            }))),
+            ..SandboxTemplate::default()
+        };
+        let network = crate::PodNetwork {
+            network_attachment: "openshell/sandbox-vf".into(),
+            resource: Some("example.com/vf".into()),
+        };
+
+        let pod_template = sandbox_template_to_k8s(
+            &template,
+            false,
+            &std::collections::HashMap::new(),
+            false,
+            &SandboxPodParams {
+                sandbox_network: Some(&network),
+                ..SandboxPodParams::default()
+            },
+        );
+
+        assert_eq!(
+            pod_template["metadata"]["annotations"][MULTUS_DEFAULT_NETWORK_ANNOTATION],
+            "openshell/sandbox-vf"
+        );
+        let resources = &pod_template["spec"]["containers"][0]["resources"];
+        assert_eq!(resources["requests"]["example.com/vf"], "1");
+        assert_eq!(resources["limits"]["example.com/vf"], "1");
+        assert_eq!(resources["requests"]["cpu"], "1");
+    }
+
+    #[test]
+    fn sandbox_network_without_a_resource_requests_no_device() {
+        let network = crate::PodNetwork {
+            network_attachment: "sandbox-net".into(),
+            resource: None,
+        };
+
+        let pod_template = sandbox_template_to_k8s(
+            &SandboxTemplate::default(),
+            false,
+            &std::collections::HashMap::new(),
+            false,
+            &SandboxPodParams {
+                sandbox_network: Some(&network),
+                ..SandboxPodParams::default()
+            },
+        );
+
+        assert_eq!(
+            pod_template["metadata"]["annotations"][MULTUS_DEFAULT_NETWORK_ANNOTATION],
+            "sandbox-net"
+        );
+        assert!(
+            pod_template["spec"]["containers"][0]
+                .get("resources")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn no_sandbox_network_leaves_the_pod_network_alone() {
+        let pod_template = sandbox_template_to_k8s(
+            &SandboxTemplate::default(),
+            false,
+            &std::collections::HashMap::new(),
+            false,
+            &SandboxPodParams::default(),
+        );
+
+        assert!(
+            pod_template["metadata"]["annotations"]
+                .get(MULTUS_DEFAULT_NETWORK_ANNOTATION)
+                .is_none()
+        );
     }
 
     #[test]

@@ -37,6 +37,14 @@ pub const BACKEND_NAME: &str = openshell_core::isolation_registration::BUILTIN_B
 /// Resource claim set by compute drivers when the workload requests GPU access.
 pub const GPU_RESOURCE_CLAIM: &str = "openshell.gpu";
 
+/// Resource claim that selects the native-network mode.
+///
+/// The Kubernetes driver sets it on every new runtime when its workload
+/// network sets `native_network`. An enforcer outside the sandbox then
+/// enforces network policy, so the runtime hands agent sockets to the kernel
+/// instead of mediating them.
+pub const NATIVE_NETWORK_RESOURCE_CLAIM: &str = "openshell.native_network";
+
 /// Resource claim set when the runtime may retain supplementary groups in
 /// addition to the image-derived workload identity.
 pub const ALLOW_EXTRA_SUPPLEMENTARY_GROUPS_RESOURCE_CLAIM: &str =

@@ -1917,6 +1917,16 @@ pub trait ComputeDriverFactory: Send + Sync {
         Ok(false)
     }
 
+    /// The sandboxes' resolvers when this configuration launches every new
+    /// runtime in native-network mode, where an external enforcer owns
+    /// the workload network. Same constraints as [`Self::validate_config`].
+    fn native_network(
+        &self,
+        _context: ComputeDriverConfigContext<'_>,
+    ) -> Result<Option<Vec<std::net::IpAddr>>> {
+        Ok(None)
+    }
+
     async fn build(&self, context: ComputeDriverBuildContext<'_>) -> Result<ComputeDriverInstance>;
 
     /// Build with a separately registered, optional in-process image updater.
@@ -2610,6 +2620,24 @@ async fn build_compute_runtime(
         &config.log_level,
         driver_startup,
     )?;
+    let native_network =
+        match &driver {
+            ConfiguredComputeDriver::Registered(registration) => registration
+                .factory
+                .native_network(ComputeDriverConfigContext {
+                    driver_name: &registration.name,
+                    gateway_name: &config.name,
+                    gateway_bind_address: config.bind_address,
+                    gateway_log_level: &config.log_level,
+                    driver_startup,
+                })?,
+            ConfiguredComputeDriver::Remote { .. } => None,
+        };
+    if native_network.is_some()
+        && config.config_delivery_mode == openshell_core::config::ConfigDeliveryMode::Push
+    {
+        return Err(Error::config(NATIVE_NETWORK_WITH_PUSH_DELIVERY));
+    }
     let telemetry_compute_driver = driver.telemetry_compute_driver(registry);
     let admission = match &driver {
         ConfiguredComputeDriver::Registered(registration) => registration
@@ -2742,8 +2770,14 @@ async fn build_compute_runtime(
                 .with_provisioning_repair_window_seconds(config.provisioning_repair_window_seconds)
         })
         .map_err(Error::config)?;
-    Ok(runtime.with_telemetry_compute_driver(telemetry_compute_driver))
+    Ok(runtime
+        .with_telemetry_compute_driver(telemetry_compute_driver)
+        .with_native_network(native_network))
 }
+
+const NATIVE_NETWORK_WITH_PUSH_DELIVERY: &str = "external_enforcer requires \
+     config_delivery_mode = \"poll\": the supervisor must poll for the enforcer's acceptance \
+     before it installs a new provider environment";
 
 #[derive(Debug, Clone)]
 enum ConfiguredComputeDriver {
