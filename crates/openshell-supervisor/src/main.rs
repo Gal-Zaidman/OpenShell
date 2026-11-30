@@ -157,6 +157,16 @@ struct Args {
     )]
     pool_max_instances: u32,
 
+    /// Network interface whose only IPv4 address is advertised in place of
+    /// `--pool-advertise-ip`, for a supervisor that sandbox runtimes reach on
+    /// an additional Pod network.
+    #[arg(
+        long,
+        env = "OPENSHELL_SUPERVISOR_POOL_ADVERTISE_INTERFACE",
+        conflicts_with = "pool_advertise_ip"
+    )]
+    pool_advertise_interface: Option<String>,
+
     /// Supervisor responsibility to run.
     #[arg(long, value_enum, default_value_t)]
     role: SupervisorRole,

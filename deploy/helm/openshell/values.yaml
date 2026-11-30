@@ -184,6 +184,35 @@ supervisor:
     # -- Workload boundary TLS listener port.
     boundaryPort: 5500
 
+# An external enforcer outside the sandbox enforces network policy. Enabling
+# it runs every new sandbox in native-network mode and renders the Kubernetes
+# driver's external_enforcer table. Requires supervisor_topology = "node".
+externalEnforcer:
+  # -- Run new sandboxes in native-network mode under an external enforcer.
+  enabled: false
+  network:
+    # The only network of every new sandbox Pod.
+    sandbox:
+      # -- Multus NetworkAttachmentDefinition, as namespace/name or a name in
+      # the sandbox namespace.
+      networkAttachment: ""
+      # -- Extended resource the attachment's device plugin allocates,
+      # requested once per sandbox Pod. Empty requests none.
+      resource: ""
+      # -- The sandboxes' only DNS servers, answered by the external enforcer.
+      nameservers: []
+    # Additional network sandbox runtimes reach their node's supervisor on.
+    # It must give each node's supervisor a fixed address, for example
+    # through static IPAM keyed by node.
+    supervisor:
+      # -- Multus NetworkAttachmentDefinition, as namespace/name or a name in
+      # the release namespace, attached to each supervisor as net1. Empty
+      # keeps runtimes on the supervisor Service ClusterIP.
+      networkAttachment: ""
+      # -- Extended resource the attachment's device plugin allocates,
+      # requested once per supervisor Pod. Empty requests none.
+      resource: ""
+
 sandbox:
   image:
     # -- Default standalone sandbox image repository.

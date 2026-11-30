@@ -19,6 +19,16 @@ rules:
     verbs:
       - get
   {{- if include "openshell.supervisorEnabled" . }}
+  {{- if include "openshell.supervisorPodNetwork" . }}
+  # The Kubernetes driver lists the supervisor Pods on a workload's node to
+  # read their address on the supervisor network.
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - list
+  {{- end }}
   # The Kubernetes driver reads the shared supervisor Service to scope each
   # sandbox's control egress to the supervisor Pods it selects.
   - apiGroups:

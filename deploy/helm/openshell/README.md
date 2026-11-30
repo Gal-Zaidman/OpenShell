@@ -659,6 +659,12 @@ for peer identity policies, multi-node registrations, and authorization.
 | certManager.serverIpAddresses | list | `["127.0.0.1"]` | IP SANs on the cert-manager-issued server certificate. |
 | certManager.serverIssuerRef | object | `{"group":"","kind":"","name":""}` | Override the issuerRef for the external server Certificate (e.g. a real LetsEncrypt/ACME ClusterIssuer for a publicly-trusted cert on an external hostname). When set, the chart creates a second server certificate from this issuer with only the hostnames in serverDnsNames; the internal server certificate is always signed by the chart's own CA. Leave name empty to use the chart CA for all server certificates (default). Requires certManager.enabled=true. |
 | credentialDrivers.vault.caConfigMapName | string | `""` | ConfigMap containing the private Vault/OpenBao CA certificate under the ca.crt key. Helm mounts it only when the Vault driver is selected. |
+| externalEnforcer.enabled | bool | `false` | Run new sandboxes in native-network mode under an external enforcer. |
+| externalEnforcer.network.sandbox.nameservers | list | `[]` | The sandboxes' only DNS servers, answered by the external enforcer. |
+| externalEnforcer.network.sandbox.networkAttachment | string | `""` | Multus NetworkAttachmentDefinition, as namespace/name or a name in the sandbox namespace. |
+| externalEnforcer.network.sandbox.resource | string | `""` | Extended resource the attachment's device plugin allocates, requested once per sandbox Pod. Empty requests none. |
+| externalEnforcer.network.supervisor.networkAttachment | string | `""` | Multus NetworkAttachmentDefinition, as namespace/name or a name in the release namespace, attached to each supervisor as net1. Empty keeps runtimes on the supervisor Service ClusterIP. |
+| externalEnforcer.network.supervisor.resource | string | `""` | Extended resource the attachment's device plugin allocates, requested once per supervisor Pod. Empty requests none. |
 | fullnameOverride | string | `""` | Override the full generated resource name. |
 | gateway.image.digest | string | `""` | Gateway image digest. When set, this takes precedence over tag. |
 | gateway.image.pullPolicy | string | `nil` | Gateway image pull policy. Empty uses global.image.pullPolicy. |

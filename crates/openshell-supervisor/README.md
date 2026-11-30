@@ -247,7 +247,10 @@ control listener: it dials the gateway and receives its assignments from it.
   and relinquishes whatever it still hosts; their workloads keep running.
 - **Pool members.** `--pool-member-id` and `--pool-advertise-ip` (or
   `OPENSHELL_SUPERVISOR_POOL_MEMBER_ID` and `_ADVERTISE_IP`) are required with
-  `--mode=shared`: every shared supervisor is a member of the gateway's
+  `--mode=shared`. `--pool-advertise-interface` (`_ADVERTISE_INTERFACE`)
+  replaces the IP with the only non-link-local IPv4 address of the named
+  interface, resolved at startup, for a supervisor runtimes reach on an
+  additional Pod network. Every shared supervisor is a member of the gateway's
   high-availability pool, and its hello names the member and its runtime
   address. The member ID is an opaque, stable logical ID served by one
   process at a time; the hello's `instance_id` and `connection_epoch` identify

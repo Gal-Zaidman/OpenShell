@@ -88,14 +88,14 @@ pub fn supervisor_placement(
 /// coordination of its sandbox instances.
 #[derive(Clone, Debug)]
 pub struct SharedSupervisor {
-    config: SharedSupervisorConfig,
+    config: std::sync::Arc<SharedSupervisorConfig>,
     supervision: SharedSupervision,
 }
 
 impl SharedSupervisor {
     pub fn new(config: SharedSupervisorConfig, supervision: SharedSupervision) -> Self {
         Self {
-            config,
+            config: std::sync::Arc::new(config),
             supervision,
         }
     }

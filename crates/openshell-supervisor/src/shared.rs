@@ -44,6 +44,11 @@ fn run_platform(args: crate::Args) -> Result<()> {
     let instance_root = args
         .session_root
         .ok_or_else(|| miette::miette!("--session-root is required for --mode=shared"))?;
+    let advertise_ip = match (args.pool_advertise_ip, &args.pool_advertise_interface) {
+        (Some(ip), _) => Some(ip),
+        (None, Some(interface)) => Some(std::net::IpAddr::V4(interface_ipv4(interface)?)),
+        (None, None) => None,
+    };
     // Every shared supervisor is a member of the gateway's supervisor pool.
     let missing = [
         (
@@ -51,15 +56,16 @@ fn run_platform(args: crate::Args) -> Result<()> {
             "--pool-member-id (OPENSHELL_SUPERVISOR_POOL_MEMBER_ID, a stable member ID)",
         ),
         (
-            args.pool_advertise_ip.is_none(),
+            advertise_ip.is_none(),
             "--pool-advertise-ip (OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP, an IP reachable \
-from sandbox runtimes)",
+from sandbox runtimes) or --pool-advertise-interface \
+(OPENSHELL_SUPERVISOR_POOL_ADVERTISE_INTERFACE)",
         ),
     ]
     .into_iter()
     .filter_map(|(missing, setting)| missing.then_some(setting))
     .collect::<Vec<_>>();
-    let (Some(name), Some(advertise_ip)) = (args.pool_member_id, args.pool_advertise_ip) else {
+    let (Some(name), Some(advertise_ip)) = (args.pool_member_id, advertise_ip) else {
         return Err(miette::miette!(
             "--mode=shared runs a supervisor pool member and needs {}",
             missing.join(", ")
@@ -203,7 +209,70 @@ async fn serve_health(listener: tokio::net::TcpListener, shutdown: impl Future<O
     }
 }
 
+/// The only IPv4 address of `interface` that isn't link-local.
+#[cfg(unix)]
+fn interface_ipv4(interface: &str) -> Result<std::net::Ipv4Addr> {
+    let addresses = nix::ifaddrs::getifaddrs()
+        .map_err(|error| miette::miette!("listing network interfaces failed: {error}"))?
+        .filter(|entry| entry.interface_name == interface)
+        .filter_map(|entry| {
+            entry
+                .address?
+                .as_sockaddr_in()
+                .map(nix::sys::socket::SockaddrIn::ip)
+        });
+    only_ipv4(interface, addresses)
+}
+
+#[cfg(unix)]
+fn only_ipv4(
+    interface: &str,
+    addresses: impl Iterator<Item = std::net::Ipv4Addr>,
+) -> Result<std::net::Ipv4Addr> {
+    let mut addresses = addresses.filter(|address| !address.is_link_local());
+    match (addresses.next(), addresses.next()) {
+        (Some(address), None) => Ok(address),
+        (None, _) => Err(miette::miette!(
+            "--pool-advertise-interface {interface} has no IPv4 address"
+        )),
+        (Some(_), Some(_)) => Err(miette::miette!(
+            "--pool-advertise-interface {interface} has more than one IPv4 address"
+        )),
+    }
+}
+
 #[cfg(not(unix))]
 fn run_platform(_args: crate::Args) -> Result<()> {
     Err(miette::miette!("--mode=shared requires Unix"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn advertise_interface_needs_exactly_one_routable_ipv4_address() {
+        let vf = Ipv4Addr::new(192, 168, 100, 2);
+        let link_local = Ipv4Addr::new(169, 254, 1, 1);
+        assert_eq!(only_ipv4("net1", [link_local, vf].into_iter()).unwrap(), vf);
+        let none = only_ipv4("net1", [link_local].into_iter()).unwrap_err();
+        assert!(none.to_string().contains("no IPv4 address"), "{none}");
+        let two = only_ipv4("net1", [vf, Ipv4Addr::new(10, 0, 0, 2)].into_iter()).unwrap_err();
+        assert!(two.to_string().contains("more than one"), "{two}");
+    }
+
+    #[test]
+    fn loopback_resolves_to_its_address() {
+        assert_eq!(
+            interface_ipv4(if cfg!(target_os = "linux") {
+                "lo"
+            } else {
+                "lo0"
+            })
+            .unwrap(),
+            Ipv4Addr::LOCALHOST
+        );
+        assert!(interface_ipv4("openshell-missing0").is_err());
+    }
 }
