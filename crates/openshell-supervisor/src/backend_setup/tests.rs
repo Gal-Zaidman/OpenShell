@@ -114,6 +114,7 @@ struct Observed {
     events: Mutex<Vec<&'static str>>,
     services: Mutex<Weak<BackendServices>>,
     discovery_unavailable: AtomicBool,
+    native_network: AtomicBool,
     deny_confirmation: AtomicBool,
     require_networking: AtomicBool,
     active: AtomicBool,
@@ -255,6 +256,7 @@ impl BackendSetup for TestSetup {
                 session_id: self.auth.session_id,
                 workload_identity: identity(),
                 vm_policy_identity: None,
+                native_network: self.observed.native_network.load(Ordering::SeqCst),
             },
             Box::new(TestLaunch {
                 name: self.built_name,
@@ -761,6 +763,85 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
                     "{user}:{group}"
                 );
             }
+        }
+    }
+}
+
+/// Both descriptor decoders read the native-network claim. The routed one
+/// serves shared instances, which the node topology uses.
+#[tokio::test]
+async fn both_decoders_read_the_native_network_claim() {
+    use openshell_sandbox_backend::boundary_protocol::{
+        SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport,
+        generate_sandbox_tls_material,
+    };
+    use openshell_sandbox_backend::runtime_routed::{RuntimeRouter, new_route_handle};
+
+    let setup = TestSetup::new();
+    let tls = generate_sandbox_tls_material(setup.auth.session_id).unwrap();
+    let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let descriptor = |transport: SandboxTransport, claimed: bool| {
+        let mut resource_claims = BTreeMap::new();
+        if claimed {
+            resource_claims.insert(
+                openshell_sandbox_backend::NATIVE_NETWORK_RESOURCE_CLAIM.into(),
+                "true".into(),
+            );
+        }
+        SandboxRuntimeDescriptor {
+            boundary_id: setup.sandbox_id.clone(),
+            generation: setup.auth.runtime_generation.to_string(),
+            session_id: setup.auth.session_id,
+            workload_identity: ResolvedWorkloadIdentity::new(
+                1000,
+                1001,
+                vec![],
+                "test".into(),
+                "test-resource".into(),
+            )
+            .unwrap(),
+            transport,
+            tls: SandboxTlsClientConfig {
+                server_name: tls.server_name.clone(),
+                trust_anchor_pem: tls.trust_anchor_pem.clone(),
+            },
+            host_gateway_ip: None,
+            resource_claims,
+            provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                "generation-1",
+                b"test-evidence",
+            )
+            .unwrap(),
+        }
+    };
+    for claimed in [false, true] {
+        let route = new_route_handle();
+        let shared_instance = RoutedBackendSetup::new(router.clone(), route.clone());
+        let cases: [(&dyn BackendSetup, SandboxTransport); 2] = [
+            (
+                &OpenShellBackendSetup,
+                SandboxTransport::Unix {
+                    socket_path: "/unused-test-runtime".into(),
+                },
+            ),
+            (
+                &shared_instance,
+                SandboxTransport::RuntimeInitiatedRouted {
+                    authority: router.local_addr().to_string(),
+                    route,
+                },
+            ),
+        ];
+        for (backend_setup, transport) in cases {
+            let selected = SelectedBackend::select(
+                backend_setup,
+                descriptor(transport, claimed).backend_descriptor().unwrap(),
+                Some(openshell_sandbox_backend::BACKEND_NAME),
+                Some(&setup.sandbox_id),
+                &setup.auth,
+            )
+            .unwrap();
+            assert_eq!(selected.native_network(), claimed);
         }
     }
 }
