@@ -1149,8 +1149,8 @@ tests:
             - key: nvidia.com/gpu
               operator: Exists
               effect: NoSchedule
-  - it: renders the external enforcer driver table
-    template: templates/gateway-config.yaml
+  - it: runs node supervisors only on external-enforcer-ready nodes
+    template: templates/supervisor.yaml
     set:
       externalEnforcer: &externalEnforcer
         enabled: true
@@ -1165,14 +1165,11 @@ tests:
         openshell.drivers.kubernetes:
           supervisor_topology: node
     asserts:
-      - matchRegex:
-          path: data["gateway.toml"]
-          pattern: 'external_enforcer = \{ namespace = "openshell-enforcer", network = \{ sandbox = \{ nameservers = \["192.168.100.1"\], network_attachment = "openshell/sandbox-vf", resource = "example.com/sandbox-vf" \} \}, service_account_name = "external-enforcer", token_secret_name = "openshell-external-enforcer-token" \}'
-      - notMatchRegex:
-          path: data["gateway.toml"]
-          pattern: 'shared_supervisor = \{[^\n]*enforcer'
-  - it: creates the external enforcer token Secret in its namespace
-    template: templates/supervisor-token-secret.yaml
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            node-restriction.kubernetes.io/openshell-external-enforcer-ready: "true"
+  - it: creates the external enforcer token Secret in its namespace and renders the driver table
     set:
       externalEnforcer: *externalEnforcer
       gatewayConfig:
@@ -1181,14 +1178,25 @@ tests:
     asserts:
       - hasDocuments:
           count: 2
+        template: templates/supervisor-token-secret.yaml
       - equal:
           path: metadata.name
           value: openshell-external-enforcer-token
         documentIndex: 1
+        template: templates/supervisor-token-secret.yaml
       - equal:
           path: metadata.namespace
           value: openshell-enforcer
         documentIndex: 1
+        template: templates/supervisor-token-secret.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'external_enforcer = \{ namespace = "openshell-enforcer", network = \{ sandbox = \{ nameservers = \["192.168.100.1"\], network_attachment = "openshell/sandbox-vf", resource = "example.com/sandbox-vf" \} \}, service_account_name = "external-enforcer", token_secret_name = "openshell-external-enforcer-token" \}'
+        template: templates/gateway-config.yaml
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'shared_supervisor = \{[^\n]*enforcer'
+        template: templates/gateway-config.yaml
   - it: requires the external enforcer's namespace
     template: templates/supervisor.yaml
     set:
@@ -1308,6 +1316,22 @@ tests:
           path: data["gateway.toml"]
           pattern: external_enforcer
         template: templates/gateway-config.yaml
+  - it: merges the external-enforcer-ready label into the configured node selector
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer: *externalEnforcer
+      supervisor:
+        nodeSelector:
+          openshell.ai/sandbox-pool: gpu
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            openshell.ai/sandbox-pool: gpu
+            node-restriction.kubernetes.io/openshell-external-enforcer-ready: "true"
   - it: keeps node-topology runtimes on their node and renders no disruption budget
     template: templates/supervisor-service.yaml
     set:

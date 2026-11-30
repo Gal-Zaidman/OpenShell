@@ -464,6 +464,10 @@ resolvers through `ComputeDriverFactory::native_network`. The workload Pod's
 `dnsConfig` names `network.sandbox.nameservers` instead of the supervisor's policy DNS on
 `127.0.0.53`, and the launch posture check holds the Pod to them; a restart
 applies the current list.
+The mode also sets
+`node-restriction.kubernetes.io/openshell-external-enforcer-ready: "true"` in
+every workload Pod's `nodeSelector`, after caller driver config, so a caller
+can't schedule a sandbox to a node the enforcer doesn't cover.
 Each launch patches the Sandbox with the workload Pod's UID in
 `openshell.ai/sandbox-runtime-workload-uid` and the gateway's runtime
 generation in `openshell.ai/sandbox-runtime-gateway-generation`. An enforcer

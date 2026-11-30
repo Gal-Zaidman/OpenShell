@@ -266,6 +266,15 @@ differences:
   its own nor a global policy gets the restrictive default policy, which blocks
   all network access except provider endpoints.
 
+The driver schedules every sandbox Pod only to nodes labeled
+`node-restriction.kubernetes.io/openshell-external-enforcer-ready=true`. The
+enforcer must keep that label `true` on exactly the nodes where it enforces.
+Until a node carries it, new sandbox Pods stay `Pending`. In the `node`
+topology the Helm chart runs the node supervisors on the same nodes, so
+removing the label from a node removes the node's supervisor, which leaves
+every sandbox on it unreachable. Enable the `NodeRestriction` admission plugin
+so a kubelet can't set the label on its own node.
+
 The mode works with `supervisor_topology = "gateway"` or `"node"`, and requires
 `config_delivery_mode = "poll"`; the gateway refuses to start otherwise. In the
 `gateway` topology each sandbox dials the supervisor Service's ClusterIP and

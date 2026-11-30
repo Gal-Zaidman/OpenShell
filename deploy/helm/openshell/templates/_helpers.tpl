@@ -385,6 +385,18 @@ native-network mode for every new sandbox.
 {{- end }}
 
 {{/*
+Node label the external enforcer keeps at "true" on the nodes where it
+enforces. Must match
+openshell_driver_kubernetes::config::EXTERNAL_ENFORCER_READY_NODE_LABEL.
+Empty without an external enforcer.
+*/}}
+{{- define "openshell.externalEnforcerReadyNodeLabel" -}}
+{{- if include "openshell.externalEnforcer" . -}}
+node-restriction.kubernetes.io/openshell-external-enforcer-ready
+{{- end -}}
+{{- end }}
+
+{{/*
 Secret in externalEnforcer.namespace that delivers the external enforcer's
 token.
 */}}
