@@ -81,6 +81,7 @@ fn spec(
         )
         .unwrap(),
         child_env: HashMap::new(),
+        native_network: false,
     }
 }
 

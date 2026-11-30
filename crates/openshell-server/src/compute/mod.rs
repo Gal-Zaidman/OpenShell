@@ -1388,6 +1388,9 @@ pub struct ComputeRuntime {
     /// coordinates one for the in-process driver.
     supervisor_host: Option<openshell_supervisor_control::SupervisorHostController>,
     dedicated_warm_supervision: Option<openshell_supervisor_control::SharedSupervision>,
+    /// The sandboxes' resolvers when the driver launches every new runtime in
+    /// native-network mode.
+    native_network: Option<Arc<[std::net::IpAddr]>>,
     service_route_index: Arc<OnceLock<Arc<crate::service_routing::ServiceRouteIndex>>>,
     #[cfg(test)]
     sandbox_update_conflict_hook: Arc<sandbox_update_conflict_hook::SandboxUpdateConflictHook>,
@@ -1508,6 +1511,7 @@ impl ComputeRuntime {
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
             supervisor_host: None,
             dedicated_warm_supervision: None,
+            native_network: None,
             service_route_index: Arc::new(OnceLock::new()),
             #[cfg(test)]
             sandbox_update_conflict_hook: Arc::new(
@@ -1538,6 +1542,23 @@ impl ComputeRuntime {
         &self,
     ) -> Option<&openshell_supervisor_control::SharedSupervision> {
         self.dedicated_warm_supervision.as_ref()
+    }
+
+    /// Launch every new runtime in native-network mode, with these
+    /// resolvers.
+    pub(crate) fn with_native_network(
+        mut self,
+        nameservers: Option<Vec<std::net::IpAddr>>,
+    ) -> Self {
+        self.native_network = nameservers.map(Into::into);
+        self
+    }
+
+    /// The sandboxes' resolvers when new runtimes launch in
+    /// native-network mode, which an external enforcer serves.
+    #[must_use]
+    pub fn native_network(&self) -> Option<&[std::net::IpAddr]> {
+        self.native_network.as_deref()
     }
 
     /// Gateway-owned assignments of the shared supervisor host, if any.
@@ -9464,6 +9485,7 @@ pub fn new_test_runtime_with_driver(
         supervisor_otlp_tls: Arc::new(OnceLock::new()),
         supervisor_host: None,
         dedicated_warm_supervision: None,
+        native_network: None,
         service_route_index: Arc::new(OnceLock::new()),
         #[cfg(test)]
         sandbox_update_conflict_hook: Arc::new(
@@ -11010,6 +11032,7 @@ mod tests {
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
             supervisor_host: None,
             dedicated_warm_supervision: None,
+            native_network: None,
             service_route_index: Arc::new(OnceLock::new()),
             sandbox_update_conflict_hook: Arc::new(
                 sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),

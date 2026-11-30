@@ -409,6 +409,8 @@ pub struct KubernetesSandboxRuntimeBoundarySpec {
     pub host_gateway_ip: Option<IpAddr>,
     pub workload_identity: ResolvedWorkloadIdentity,
     pub child_env: HashMap<String, String>,
+    /// Claim native-network mode for the runtime.
+    pub native_network: bool,
 }
 
 /// Protected workload-pod config and matching sandbox-runtime descriptor.
@@ -477,6 +479,20 @@ impl KubernetesSandboxRuntimeBoundarySpec {
                 self.egress_policy_resource_version,
             ),
         ]);
+        if self.native_network {
+            if !matches!(
+                self.control_path,
+                KubernetesControlPath::RuntimeInitiatedShared { .. }
+            ) {
+                return Err(BackendError::Descriptor(
+                    "native-network mode requires the shared supervisor control path".into(),
+                ));
+            }
+            resource_claims.insert(
+                openshell_sandbox_backend::NATIVE_NETWORK_RESOURCE_CLAIM.to_string(),
+                "true".to_string(),
+            );
+        }
         let mut supervisor_namespace = None;
         let mut shared_port = None;
         let (listener, transport) = match self.control_path {
@@ -705,7 +721,41 @@ mod tests {
             )
             .unwrap(),
             child_env: HashMap::new(),
+            native_network: false,
         }
+    }
+
+    #[test]
+    fn native_network_claim_is_written_on_both_sides_only_when_set() {
+        let claim = openshell_sandbox_backend::NATIVE_NETWORK_RESOURCE_CLAIM;
+        let stock = spec().provision().unwrap();
+        assert!(!stock.runtime_descriptor.resource_claims.contains_key(claim));
+
+        let dedicated = KubernetesSandboxRuntimeBoundarySpec {
+            native_network: true,
+            ..spec()
+        };
+        assert!(dedicated.provision().is_err());
+
+        let native = KubernetesSandboxRuntimeBoundarySpec {
+            native_network: true,
+            control_path: KubernetesControlPath::RuntimeInitiatedShared {
+                control_authority: "openshell-supervisor.openshell.svc:5500".to_string(),
+                supervisor_address: "10.43.0.9:5500".parse().expect("valid target"),
+                supervisor_namespace: "openshell".to_string(),
+                route: "route-1".to_string(),
+                control_policy_uid: "control-policy-uid".to_string(),
+                control_policy_resource_version: "7".to_string(),
+            },
+            ..spec()
+        }
+        .provision()
+        .unwrap();
+        assert_eq!(native.runtime_descriptor.resource_claims[claim], "true");
+        assert_eq!(
+            native.boundary_config.resource_claims,
+            native.runtime_descriptor.resource_claims
+        );
     }
 
     #[test]

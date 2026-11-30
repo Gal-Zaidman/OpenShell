@@ -69,12 +69,21 @@ impl ComputeDriverFactory for OptInFactory {
 }
 
 async fn registered_runtime(factory: impl ComputeDriverFactory + 'static) -> crate::ComputeRuntime {
+    build_runtime(factory, openshell_core::Config::new(None))
+        .await
+        .unwrap()
+        .with_sandbox_updates(true)
+}
+
+async fn build_runtime(
+    factory: impl ComputeDriverFactory + 'static,
+    config: openshell_core::Config,
+) -> openshell_core::Result<crate::ComputeRuntime> {
     let mut registry = ComputeDriverRegistry::new();
     registry
         .install(ComputeDriverRegistration::new("fixture", 0, None, factory).unwrap())
         .unwrap();
     let selection = registry.select(Some("fixture")).unwrap();
-    let config = openshell_core::Config::new(None);
     let overrides = BTreeMap::new();
     let startup = crate::compute::driver_config::DriverStartupContext {
         file: None,
@@ -119,8 +128,52 @@ async fn registered_runtime(factory: impl ComputeDriverFactory + 'static) -> cra
         tokio::sync::watch::channel(false).1,
     )
     .await
-    .unwrap()
-    .with_sandbox_updates(true)
+}
+
+struct NativeNetworkFactory;
+
+#[async_trait::async_trait]
+impl ComputeDriverFactory for NativeNetworkFactory {
+    fn native_network(
+        &self,
+        _context: crate::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<Option<Vec<std::net::IpAddr>>> {
+        Ok(Some(vec!["192.168.100.1".parse().unwrap()]))
+    }
+
+    async fn build(
+        &self,
+        _context: ComputeDriverBuildContext<'_>,
+    ) -> openshell_core::Result<ComputeDriverInstance> {
+        Ok(ComputeDriverInstance::InProcess(Arc::new(
+            crate::compute::NoopTestDriver::default(),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn native_network_is_stored_and_refuses_push_delivery() {
+    let runtime = build_runtime(NativeNetworkFactory, openshell_core::Config::new(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.native_network(),
+        Some(&["192.168.100.1".parse::<std::net::IpAddr>().unwrap()][..])
+    );
+    let baseline = registered_runtime(BaselineFactory {
+        driver: Arc::new(crate::compute::NoopTestDriver::default()),
+        calls: Arc::new(AtomicUsize::new(0)),
+    })
+    .await;
+    assert_eq!(baseline.native_network(), None);
+
+    let mut push = openshell_core::Config::new(None);
+    push.config_delivery_mode = openshell_core::config::ConfigDeliveryMode::Push;
+    let error = build_runtime(NativeNetworkFactory, push).await.unwrap_err();
+    assert!(
+        error.to_string().contains("config_delivery_mode"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

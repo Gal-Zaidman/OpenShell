@@ -245,6 +245,15 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         Ok(kubernetes_config(context)?.shared_supervisor.is_some())
     }
 
+    fn native_network(
+        &self,
+        context: openshell_server::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<Option<Vec<std::net::IpAddr>>> {
+        Ok(kubernetes_config(context)?
+            .external_enforcer()
+            .map(|enforcer| enforcer.nameservers().to_vec()))
+    }
+
     async fn build(
         &self,
         context: openshell_server::ComputeDriverBuildContext<'_>,

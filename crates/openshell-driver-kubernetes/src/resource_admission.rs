@@ -84,7 +84,12 @@ fn reference(refs: &mut BTreeSet<Reference>, kind: &'static str, name: Option<&s
     }
 }
 
-fn inventory(spec: &Value, private_secret: &str) -> Result<BTreeSet<Reference>, Status> {
+/// `network_resource` is the workload network device the driver requests itself.
+fn inventory(
+    spec: &Value,
+    private_secret: &str,
+    network_resource: Option<&str>,
+) -> Result<BTreeSet<Reference>, Status> {
     let deny = || {
         Status::failed_precondition("workload contains an unsupported external resource attachment")
     };
@@ -155,7 +160,10 @@ fn inventory(spec: &Value, private_secret: &str) -> Result<BTreeSet<Reference>, 
                     .into_iter()
                     .flatten()
                 {
-                    if resource.contains('/') && resource != "nvidia.com/gpu" {
+                    if resource.contains('/')
+                        && resource != "nvidia.com/gpu"
+                        && Some(resource.as_str()) != network_resource
+                    {
                         return Err(deny());
                     }
                 }
@@ -175,13 +183,14 @@ pub async fn admit(
     namespace: &str,
     spec: &Value,
     private_secret: &str,
+    network_resource: Option<&str>,
 ) -> Result<Identities, Status> {
     policy.validate().map_err(Status::failed_precondition)?;
     if !policy.enabled {
         return Ok(BTreeMap::new());
     }
     let mut identities = BTreeMap::new();
-    for reference in inventory(spec, private_secret)? {
+    for reference in inventory(spec, private_secret, network_resource)? {
         let (group, version, plural, cluster) = match reference.kind {
             "PersistentVolumeClaim" => ("", "v1", "persistentvolumeclaims", false),
             "RuntimeClass" => ("node.k8s.io", "v1", "runtimeclasses", true),
@@ -325,6 +334,7 @@ mod tests {
                     "shared",
                     &spec,
                     "private",
+                    None,
                 )
                 .await;
                 assert_eq!(result.is_ok(), allowed, "{result:?}");
@@ -392,6 +402,7 @@ mod tests {
                 "shared",
                 &spec,
                 "private",
+                None,
             )
             .await
             .expect_err("lookup must fail");
@@ -442,6 +453,7 @@ mod tests {
             "shared",
             &spec,
             "private",
+            None,
         )
         .await
         .expect_err("unlabelled RuntimeClass must be denied");
@@ -458,7 +470,7 @@ mod tests {
         let pod = serde_json::json!({"automountServiceAccountToken":false,"runtimeClassName":"r","priorityClassName":"p",
             "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"gateway-db","readOnly":true}}],
             "imagePullSecrets":[{"name":"regcred"}]});
-        let refs = inventory(&pod, "private").unwrap();
+        let refs = inventory(&pod, "private", None).unwrap();
         assert_eq!(refs.len(), 3);
         assert!(
             refs.iter()
@@ -472,13 +484,23 @@ mod tests {
     #[test]
     fn rejects_unsupported_volume_sources_but_allows_gpu() {
         for kind in ["hostPath", "csi", "projected", "image", "configMap"] {
-            assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x",kind:{}}]}), "private").is_err());
+            assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x",kind:{}}]}), "private", None).is_err());
         }
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"external"}}]}), "private").is_err());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"private"}}]}), "private").is_ok());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"envFrom":[{"secretRef":{"name":"external"}}]}]}), "private").is_err());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"env":[{"valueFrom":{"configMapKeyRef":{"name":"external"}}}]}]}), "private").is_err());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"resources":{"limits":{"nvidia.com/gpu":"1"}}}]}), "private").is_ok());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"external"}}]}), "private", None).is_err());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"private"}}]}), "private", None).is_ok());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"envFrom":[{"secretRef":{"name":"external"}}]}]}), "private", None).is_err());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"env":[{"valueFrom":{"configMapKeyRef":{"name":"external"}}}]}]}), "private", None).is_err());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"resources":{"limits":{"nvidia.com/gpu":"1"}}}]}), "private", None).is_ok());
+    }
+    #[test]
+    fn accepts_only_the_configured_sandbox_network_resource() {
+        let pod = |resource: &str| {
+            serde_json::json!({"automountServiceAccountToken":false,"containers":[{"resources":{
+                "requests":{resource:"1"},"limits":{resource:"1"}}}]})
+        };
+        assert!(inventory(&pod("example.com/vf"), "private", None).is_err());
+        assert!(inventory(&pod("example.com/vf"), "private", Some("example.com/vf")).is_ok());
+        assert!(inventory(&pod("example.com/other"), "private", Some("example.com/vf")).is_err());
     }
     #[test]
     fn legacy_and_forbidden_config_records_fail_closed() {
