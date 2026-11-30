@@ -174,7 +174,8 @@ supervisor:
   affinity: {}
   # -- Node selector for the shared supervisor pod. With
   # supervisor_topology = "node", it must cover every node that can host
-  # sandboxes.
+  # sandboxes, and `externalEnforcer.enabled` adds
+  # `node-restriction.kubernetes.io/openshell-external-enforcer-ready: "true"`.
   nodeSelector: {}
   # -- Tolerations for the shared supervisor pod. With
   # supervisor_topology = "node", tolerate every taint sandboxes tolerate.
@@ -188,8 +189,8 @@ supervisor:
 
 # An external enforcer outside the sandbox enforces network policy and injects
 # credentials. Enabling it runs every new sandbox in native-network mode and
-# renders the Kubernetes driver's external_enforcer table. Requires
-# supervisor_topology = "node".
+# renders the Kubernetes driver's external_enforcer table. Experimental: it
+# requires a gateway image built with the experimental feature.
 externalEnforcer:
   # -- Run new sandboxes in native-network mode under an external enforcer.
   enabled: false

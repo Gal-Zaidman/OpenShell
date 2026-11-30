@@ -283,6 +283,11 @@ redeploy the gateway and then stop/start every affected sandbox.
 
 ## Native Network Mode
 
+Native-network mode is experimental. A gateway built without the experimental
+feature bundle refuses to start with `external_enforcer` configured. Build it
+with `cargo build -p openshell-gateway --features experimental`, or use
+published Release Dev artifacts.
+
 With `[openshell.drivers.kubernetes.external_enforcer]` configured, every new
 sandbox runs in native-network mode. An external enforcer on the sandbox
 network enforces the sandbox's network policy, and the sandbox doesn't mediate

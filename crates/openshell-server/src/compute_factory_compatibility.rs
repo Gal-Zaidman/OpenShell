@@ -151,6 +151,19 @@ impl ComputeDriverFactory for NativeNetworkFactory {
     }
 }
 
+#[cfg(not(feature = "experimental"))]
+#[tokio::test]
+async fn native_network_requires_the_experimental_feature() {
+    let error = build_runtime(NativeNetworkFactory, openshell_core::Config::new(None))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("experimental feature"),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "experimental")]
 #[tokio::test]
 async fn native_network_is_stored_and_refuses_push_delivery() {
     let runtime = build_runtime(NativeNetworkFactory, openshell_core::Config::new(None))
