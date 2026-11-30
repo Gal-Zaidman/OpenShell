@@ -24,6 +24,7 @@
 {{- $endpointUrl := urlParse $endpoint }}
 {{- $gatewayTls := and (not .Values.server.disableTls) .Values.server.tls.clientTlsSecretName }}
 {{- $node := include "openshell.supervisorNodeTopology" . }}
+{{- $podNetwork := include "openshell.supervisorPodNetwork" . | fromYaml }}
 # One supervisor process per replica hosts a sandbox instance for each sandbox
 # generation placed on it. The process dials the gateway over TLS with the
 # supervisor token the gateway mints for it and receives its assignments from
@@ -71,6 +72,11 @@ spec:
     metadata:
       labels:
         {{- include "openshell.supervisorSelectorLabels" . | nindent 8 }}
+      {{- with $podNetwork }}
+      # Sandbox runtimes on this node dial the supervisor's net1 address.
+      annotations:
+        k8s.v1.cni.cncf.io/networks: {{ printf "%s@net1" (get . "network_attachment") | quote }}
+      {{- end }}
     spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
@@ -159,15 +165,21 @@ spec:
             {{- end }}
             # Pool membership: the Pod name (the node name in the node
             # topology) is this member's stable ID, and other members redirect
-            # the runtimes of its instances to its Pod IP.
+            # the runtimes of its instances to its Pod IP, or to its net1
+            # address on the supervisor network.
             - name: OPENSHELL_SUPERVISOR_POOL_MEMBER_ID
               valueFrom:
                 fieldRef:
                   fieldPath: {{ ternary "spec.nodeName" "metadata.name" (eq $node "true") }}
+            {{- if $podNetwork }}
+            - name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_INTERFACE
+              value: net1
+            {{- else }}
             - name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            {{- end }}
             # The same per-member cap the gateway places by.
             - name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
               value: {{ include "openshell.supervisorMaxInstancesPerMember" . | quote }}
@@ -188,7 +200,12 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-          {{- with .Values.supervisor.resources }}
+          {{- $resources := deepCopy (.Values.supervisor.resources | default dict) }}
+          {{- with get $podNetwork "resource" }}
+          {{- $_ := set $resources "requests" (merge (dict . "1") (get $resources "requests" | default dict)) }}
+          {{- $_ := set $resources "limits" (merge (dict . "1") (get $resources "limits" | default dict)) }}
+          {{- end }}
+          {{- with $resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}

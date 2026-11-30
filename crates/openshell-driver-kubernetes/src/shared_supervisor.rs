@@ -115,14 +115,14 @@ pub fn recorded_node_member(object: &DynamicObject) -> Option<String> {
 /// coordination of its sandbox instances.
 #[derive(Clone, Debug)]
 pub struct SharedSupervisor {
-    config: SharedSupervisorConfig,
+    config: std::sync::Arc<SharedSupervisorConfig>,
     supervision: SharedSupervision,
 }
 
 impl SharedSupervisor {
     pub fn new(config: SharedSupervisorConfig, supervision: SharedSupervision) -> Self {
         Self {
-            config,
+            config: std::sync::Arc::new(config),
             supervision,
         }
     }

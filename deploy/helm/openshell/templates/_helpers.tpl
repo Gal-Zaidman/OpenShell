@@ -377,6 +377,40 @@ replicated Deployment.
 {{- end }}
 
 {{/*
+"true" when an external enforcer enforces network policy, which selects
+native-network mode for every new sandbox.
+*/}}
+{{- define "openshell.externalEnforcer" -}}
+{{- if get (.Values.externalEnforcer | default dict) "enabled" -}}true{{- end -}}
+{{- end }}
+
+{{/*
+A network table from externalEnforcer.network values, or empty when it names
+no attachment.
+*/}}
+{{- define "openshell.externalEnforcerPodNetwork" -}}
+{{- with get . "networkAttachment" -}}
+network_attachment: {{ . | quote }}
+{{- end -}}
+{{- with get . "resource" }}
+resource: {{ . | quote }}
+{{- end -}}
+{{- end }}
+
+{{/*
+The node supervisors' additional network, the driver's
+external_enforcer.network.supervisor table, or empty when none is configured.
+*/}}
+{{- define "openshell.supervisorPodNetwork" -}}
+{{- if include "openshell.externalEnforcer" . -}}
+{{- $network := get (.Values.externalEnforcer.network | default dict) "supervisor" | default dict -}}
+{{- if get $network "networkAttachment" -}}
+{{- include "openshell.externalEnforcerPodNetwork" $network -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Whether the shared supervisor PodDisruptionBudget renders. A missing
 podDisruptionBudget map or enabled value means enabled on older releases.
 */}}
@@ -850,6 +884,18 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{- if include "openshell.supervisorEnabled" . -}}
 {{- $_ := set $kubernetes "shared_supervisor" (dict "service_name" (include "openshell.supervisorName" .) "service_namespace" .Release.Namespace "runtime_port" 5500 "token_secret_name" (printf "%s-token" (include "openshell.supervisorName" .)) "service_account_name" (include "openshell.supervisorName" .) "require_identity_token" (.Values.supervisor.requireIdentityToken | default false)) -}}
 {{- end -}}
+{{/* The chart owns the external enforcer table. */}}
+{{- if include "openshell.externalEnforcer" . -}}
+{{- $values := .Values.externalEnforcer -}}
+{{- $networkValues := $values.network | default dict -}}
+{{- $sandboxValues := get $networkValues "sandbox" | default dict -}}
+{{- $sandbox := include "openshell.externalEnforcerPodNetwork" $sandboxValues | fromYaml | default dict -}}
+{{- $_ := set $sandbox "nameservers" (get $sandboxValues "nameservers" | default list) -}}
+{{- $network := dict "sandbox" $sandbox -}}
+{{- $supervisor := include "openshell.supervisorPodNetwork" . | fromYaml -}}
+{{- if $supervisor -}}{{- $_ := set $network "supervisor" $supervisor -}}{{- end -}}
+{{- $_ := set $kubernetes "external_enforcer" (dict "network" $network) -}}
+{{- end -}}
 {{- toYaml $kubernetes -}}
 {{- end }}
 
@@ -893,6 +939,35 @@ Validate chart values that Helm would otherwise accept silently.
 {{- end -}}
 {{- if hasKey (get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict) "shared_supervisor" -}}
 {{- fail "shared_supervisor is rendered by the chart; set only supervisor_topology" -}}
+{{- end -}}
+{{- range $key := keys (.Values.gatewayConfig | default dict) -}}
+{{- if hasPrefix "openshell.drivers.kubernetes.external_enforcer" $key -}}
+{{- fail "external_enforcer is rendered by the chart; set externalEnforcer instead" -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey (get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict) "external_enforcer" -}}
+{{- fail "external_enforcer is rendered by the chart; set externalEnforcer instead" -}}
+{{- end -}}
+{{- if include "openshell.externalEnforcer" . -}}
+{{- $enforcer := .Values.externalEnforcer -}}
+{{- $network := $enforcer.network | default dict -}}
+{{- $sandbox := get $network "sandbox" | default dict -}}
+{{- $supervisor := get $network "supervisor" | default dict -}}
+{{- if not (include "openshell.supervisorNodeTopology" .) -}}
+{{- fail "externalEnforcer requires supervisor_topology=node; the external enforcer admits no inbound connections, so each workload needs its node's supervisor" -}}
+{{- end -}}
+{{- if not (get $sandbox "networkAttachment") -}}
+{{- fail "externalEnforcer.network.sandbox.networkAttachment is required" -}}
+{{- end -}}
+{{- if not (get $sandbox "nameservers") -}}
+{{- fail "externalEnforcer.network.sandbox.nameservers is required; the external enforcer answers the sandboxes' DNS" -}}
+{{- end -}}
+{{- if and (get $supervisor "resource") (not (get $supervisor "networkAttachment")) -}}
+{{- fail "externalEnforcer.network.supervisor.resource requires externalEnforcer.network.supervisor.networkAttachment" -}}
+{{- end -}}
+{{- if and (include "openshell.supervisorPodNetwork" .) (get (include "openshell.appListenerConfig" . | fromYaml) "enabled") -}}
+{{- fail "externalEnforcer.network.supervisor does not support the supervisor app listener" -}}
+{{- end -}}
 {{- end -}}
 {{- include "openshell.validateSupervisorAutoscaling" . -}}
 {{- $pdb := get (.Values.supervisor | default dict) "podDisruptionBudget" | default dict -}}

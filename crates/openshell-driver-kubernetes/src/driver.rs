@@ -446,8 +446,7 @@ impl GenerationLaunchTarget {
     }
 }
 
-/// A generation whose bootstrap Secret exists, ready to launch once its node
-/// is known.
+/// A generation ready to launch once its node is known.
 struct PreparedGeneration {
     namespace: String,
     cr_name: String,
@@ -457,12 +456,25 @@ struct PreparedGeneration {
     names: SandboxRuntimeNames,
     launch_authentication: openshell_core::jwt::SandboxLaunchAuthentication,
     staged: StagedBootstrapMaterial,
-    runtime_descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
+    boundary: GenerationBoundary,
     proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
     target: GenerationLaunchTarget,
     admission_object: DynamicObject,
     workload_pod_uid: String,
     workload_pod_name: String,
+}
+
+/// A generation's workload boundary: provisioned into its bootstrap Secret,
+/// or waiting for the node whose supervisor address it names.
+enum GenerationBoundary {
+    Installed(Box<openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor>),
+    Pending(Box<PendingBoundary>),
+}
+
+struct PendingBoundary {
+    spec: KubernetesSandboxRuntimeBoundarySpec,
+    certificate_chain_pem: Vec<u8>,
+    private_key_pem: Vec<u8>,
 }
 
 /// Where workload runtimes reach the gateway's shared supervisor.
@@ -3894,6 +3906,77 @@ impl KubernetesComputeDriver {
         Ok(Some(node_supervisor_pod_affinity(&target)))
     }
 
+    /// Provision the workload boundary and write it to the bootstrap Secret
+    /// the workload Pod mounts.
+    async fn install_bootstrap_boundary(
+        &self,
+        namespace: &str,
+        names: &SandboxRuntimeNames,
+        sandbox_id: &str,
+        pending: PendingBoundary,
+        owner: OwnerReference,
+    ) -> Result<
+        openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
+        KubernetesDriverError,
+    > {
+        let provisioned = pending
+            .spec
+            .provision()
+            .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
+        let sandbox_secret = sandbox_bootstrap_secret(
+            namespace,
+            names,
+            sandbox_id,
+            provisioned
+                .boundary_config
+                .encode()
+                .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
+            pending.certificate_chain_pem,
+            pending.private_key_pem,
+            owner,
+        );
+        Api::<Secret>::namespaced(self.client.clone(), namespace)
+            .create(&PostParams::default(), &sandbox_secret)
+            .await
+            .map_err(KubernetesDriverError::from_kube)?;
+        Ok(provisioned.runtime_descriptor)
+    }
+
+    /// The address of `node`'s Ready supervisor on `network`, from the Multus
+    /// `network-status` of the Pods the shared supervisor Service selects.
+    async fn node_supervisor_network_address(
+        &self,
+        target: &SharedSupervisorTarget,
+        network: &crate::PodNetwork,
+        node: &str,
+    ) -> Result<std::net::IpAddr, KubernetesDriverError> {
+        let pods = Api::<Pod>::namespaced(self.client.clone(), &target.namespace);
+        let selector = target
+            .selector
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let list = tokio::time::timeout(
+            KUBE_API_TIMEOUT,
+            pods.list(
+                &ListParams::default()
+                    .labels(&selector)
+                    .fields(&format!("spec.nodeName={node}")),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            KubernetesDriverError::Message("timed out listing the node supervisor Pods".to_string())
+        })?
+        .map_err(KubernetesDriverError::from_kube)?;
+        supervisor_network_address(
+            &list.items,
+            &qualified_network_attachment(&network.network_attachment, &target.namespace),
+            node,
+        )
+    }
+
     /// Create or validate this sandbox's egress allowance to the shared
     /// supervisor and return the stored coordinates bound into its evidence.
     async fn ensure_sandbox_runtime_shared_control_policy(
@@ -4161,7 +4244,7 @@ impl KubernetesComputeDriver {
                 },
             ),
         };
-        let provisioned = KubernetesSandboxRuntimeBoundarySpec {
+        let spec = KubernetesSandboxRuntimeBoundarySpec {
             boundary_id: sandbox_id.to_string(),
             generation: launch_authentication
                 .supervisor
@@ -4192,26 +4275,35 @@ impl KubernetesComputeDriver {
             workload_identity,
             child_env,
             native_network: self.config.external_enforcer().is_some(),
-        }
-        .provision()
-        .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
+        };
         let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
-        let sandbox_secret = sandbox_bootstrap_secret(
-            namespace,
-            names,
-            sandbox_id,
-            provisioned
-                .boundary_config
-                .encode()
-                .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
-            tls.certificate_chain_pem.into_bytes(),
-            tls.private_key_pem.into_bytes(),
-            workload_owner.clone(),
-        );
-        Api::<Secret>::namespaced(self.client.clone(), namespace)
-            .create(&PostParams::default(), &sandbox_secret)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?;
+        let pending = PendingBoundary {
+            spec,
+            certificate_chain_pem: tls.certificate_chain_pem.into_bytes(),
+            private_key_pem: tls.private_key_pem.into_bytes(),
+        };
+        // On a supervisor network the runtime dials its own node's supervisor
+        // address, which is known only once the Pod is scheduled.
+        let supervisor_network = self
+            .config
+            .external_enforcer()
+            .and_then(|enforcer| enforcer.network.supervisor.as_ref());
+        let boundary = if matches!(target, GenerationLaunchTarget::Shared { .. })
+            && supervisor_network.is_some()
+        {
+            GenerationBoundary::Pending(Box::new(pending))
+        } else {
+            GenerationBoundary::Installed(Box::new(
+                self.install_bootstrap_boundary(
+                    namespace,
+                    names,
+                    sandbox_id,
+                    pending,
+                    workload_owner.clone(),
+                )
+                .await?,
+            ))
+        };
         if matches!(target, GenerationLaunchTarget::Shared { .. }) {
             self.create_generation_image_pull_secrets(
                 namespace,
@@ -4231,7 +4323,7 @@ impl KubernetesComputeDriver {
             names: names.clone(),
             launch_authentication: launch_authentication.clone(),
             staged,
-            runtime_descriptor: provisioned.runtime_descriptor,
+            boundary,
             proxy_ca,
             target,
             admission_object,
@@ -4404,7 +4496,7 @@ impl KubernetesComputeDriver {
             names,
             launch_authentication,
             staged,
-            runtime_descriptor,
+            boundary,
             proxy_ca,
             target,
             admission_object,
@@ -4446,6 +4538,45 @@ impl KubernetesComputeDriver {
         }
 
         let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
+        let runtime_descriptor = match boundary {
+            GenerationBoundary::Installed(descriptor) => *descriptor,
+            GenerationBoundary::Pending(mut pending) => {
+                let (GenerationLaunchTarget::Shared { target, .. }, Some(node)) =
+                    (&target, &node_member)
+                else {
+                    return Err(KubernetesDriverError::Message(
+                        "a pending sandbox boundary needs a scheduled node supervisor".to_string(),
+                    ));
+                };
+                let network = self
+                    .config
+                    .external_enforcer()
+                    .and_then(|enforcer| enforcer.network.supervisor.as_ref())
+                    .ok_or_else(|| {
+                        KubernetesDriverError::Message(
+                            "a pending sandbox boundary needs external_enforcer.network.supervisor"
+                                .to_string(),
+                        )
+                    })?;
+                let address = self
+                    .node_supervisor_network_address(target, network, node)
+                    .await?;
+                if let KubernetesControlPath::RuntimeInitiatedShared {
+                    supervisor_address, ..
+                } = &mut pending.spec.control_path
+                {
+                    *supervisor_address = std::net::SocketAddr::new(address, target.address.port());
+                }
+                self.install_bootstrap_boundary(
+                    namespace,
+                    names,
+                    sandbox_id,
+                    *pending,
+                    workload_owner.clone(),
+                )
+                .await?
+            }
+        };
         let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
         match &target {
             GenerationLaunchTarget::Dedicated { pod_uid, .. } => {
@@ -4558,7 +4689,7 @@ impl KubernetesComputeDriver {
         }
         let control = match target {
             GenerationLaunchTarget::Dedicated { .. } => BootstrapControl::SupervisorPod {
-                pods,
+                pods: Box::new(pods),
                 name: names.supervisor_pod.clone(),
             },
             GenerationLaunchTarget::Shared { shared, route, .. } => {
@@ -6666,7 +6797,7 @@ fn shared_instance_registration(
 /// What bootstrap completion waits for before the runtime is declared ready.
 enum BootstrapControl {
     /// The generation's dedicated supervisor Pod becomes Ready.
-    SupervisorPod { pods: Api<Pod>, name: String },
+    SupervisorPod { pods: Box<Api<Pod>>, name: String },
     /// The gateway accepts the generation's shared-supervisor sandbox instance.
     SharedInstance {
         shared: SharedSupervisor,
@@ -6685,7 +6816,7 @@ impl BootstrapControl {
                             == SandboxRuntimeControlAvailability::Available
                     })
                 };
-                match await_condition(pods, &name, available).await {
+                match await_condition(*pods, &name, available).await {
                     Ok(Some(_)) => true,
                     Ok(None) => false,
                     Err(error) => {
@@ -8259,6 +8390,85 @@ fn sandbox_runtime_awaits_launch(
             == Some(workload_pod_uid)
 }
 
+/// Multus names a network by `namespace/name`, resolving a bare name in the
+/// Pod's namespace.
+fn qualified_network_attachment(attachment: &str, namespace: &str) -> String {
+    if attachment.contains('/') {
+        attachment.to_string()
+    } else {
+        format!("{namespace}/{attachment}")
+    }
+}
+
+/// The IPv4 address the Ready supervisor `pods` on `node` have on
+/// `attachment`. Every Ready Pod must report exactly one, and all the same.
+fn supervisor_network_address(
+    pods: &[Pod],
+    attachment: &str,
+    node: &str,
+) -> Result<std::net::IpAddr, KubernetesDriverError> {
+    let mut address = None;
+    for pod in pods.iter().filter(|pod| {
+        matches!(
+            sandbox_runtime_control_availability_from_pod(pod),
+            SandboxRuntimeControlAvailability::Available
+        )
+    }) {
+        let found = pod
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(MULTUS_NETWORK_STATUS_ANNOTATION))
+            .and_then(|status| network_status_ipv4(status, attachment))
+            .ok_or_else(|| {
+                KubernetesDriverError::Precondition(format!(
+                    "the supervisor on node {node} has no single IPv4 address on network {attachment}"
+                ))
+            })?;
+        if address.is_some_and(|address| address != found) {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "the supervisors on node {node} report different addresses on network {attachment}"
+            )));
+        }
+        address = Some(found);
+    }
+    address.map(std::net::IpAddr::V4).ok_or_else(|| {
+        KubernetesDriverError::Precondition(format!("no Ready supervisor runs on node {node}"))
+    })
+}
+
+/// The only routable IPv4 address of the `network-status` entry named
+/// `attachment`, ignoring link-local ones as the supervisor does. Multus may
+/// report an address with or without its prefix length.
+fn network_status_ipv4(status: &str, attachment: &str) -> Option<std::net::Ipv4Addr> {
+    let entries: Vec<serde_json::Value> = serde_json::from_str(status).ok()?;
+    let mut matching = entries
+        .iter()
+        .filter(|entry| entry["name"].as_str() == Some(attachment));
+    let entry = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let mut addresses = entry["ips"].as_array()?.iter().filter_map(|ip| {
+        let ip = ip.as_str()?;
+        ip.split_once('/')
+            .map_or(ip, |(address, _)| address)
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .filter(|address| {
+                !(address.is_link_local()
+                    || address.is_loopback()
+                    || address.is_unspecified()
+                    || address.is_multicast()
+                    || address.is_broadcast())
+            })
+    });
+    match (addresses.next(), addresses.next()) {
+        (Some(address), None) => Some(address),
+        _ => None,
+    }
+}
+
 fn sandbox_bootstrap_secret_name(spec: &serde_json::Value) -> Option<&str> {
     spec["volumes"]
         .as_array()?
@@ -8711,6 +8921,7 @@ struct SandboxPodParams<'a> {
 
 /// Multus replaces the Pod's cluster network with this attachment.
 const MULTUS_DEFAULT_NETWORK_ANNOTATION: &str = "v1.multus-cni.io/default-network";
+const MULTUS_NETWORK_STATUS_ANNOTATION: &str = "k8s.v1.cni.cncf.io/network-status";
 
 impl Default for SandboxPodParams<'_> {
     fn default() -> Self {
@@ -10289,6 +10500,7 @@ mod tests {
                         },
                         nameservers: vec![std::net::IpAddr::from([192, 168, 100, 1])],
                     },
+                    supervisor: None,
                 },
             }),
             ..KubernetesComputeConfig::default()
@@ -10899,7 +11111,7 @@ mod tests {
                 upstream_proxy_ca_bundle: None,
                 client_tls: None,
             },
-            runtime_descriptor: provisioned.runtime_descriptor,
+            boundary: GenerationBoundary::Installed(Box::new(provisioned.runtime_descriptor)),
             proxy_ca: generate_proxy_ca_material().unwrap(),
             target: GenerationLaunchTarget::Shared {
                 shared,
@@ -16239,6 +16451,193 @@ mod tests {
         let gpu = resources.gpu.unwrap();
         assert!(gpu.default_selection_supported);
         assert!(gpu.count_selection_supported);
+    }
+
+    fn supervisor_pod(ready: bool, network_status: Option<serde_json::Value>) -> Pod {
+        let mut pod = serde_json::json!({
+            "metadata": {"name": "openshell-supervisor-abc"},
+            "status": {
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": if ready { "True" } else { "False" }}]
+            }
+        });
+        if let Some(status) = network_status {
+            pod["metadata"]["annotations"] =
+                serde_json::json!({MULTUS_NETWORK_STATUS_ANNOTATION: status.to_string()});
+        }
+        serde_json::from_value(pod).unwrap()
+    }
+
+    #[test]
+    fn supervisor_network_address_uses_the_named_attachment_entry() {
+        let status = serde_json::json!([
+            {"name": "cluster-default", "interface": "eth0", "ips": ["10.244.1.5"], "default": true},
+            {"name": "openshell/supervisor-vf", "interface": "net1", "ips": ["fd00::2", "192.168.100.2/24"]}
+        ]);
+        let pods = [
+            supervisor_pod(true, Some(status)),
+            // A Pod that isn't Ready is ignored, even with another address.
+            supervisor_pod(
+                false,
+                Some(serde_json::json!([
+                    {"name": "openshell/supervisor-vf", "ips": ["192.168.100.9"]}
+                ])),
+            ),
+        ];
+        assert_eq!(
+            supervisor_network_address(&pods, "openshell/supervisor-vf", "node-a").unwrap(),
+            std::net::IpAddr::from([192, 168, 100, 2])
+        );
+        let link_local = serde_json::json!([
+            {"name": "openshell/supervisor-vf", "ips": ["169.254.1.1", "192.168.100.2"]}
+        ]);
+        assert_eq!(
+            supervisor_network_address(
+                &[supervisor_pod(true, Some(link_local))],
+                "openshell/supervisor-vf",
+                "node-a"
+            )
+            .unwrap(),
+            std::net::IpAddr::from([192, 168, 100, 2])
+        );
+        for unroutable in ["127.0.0.1", "0.0.0.0", "224.0.0.1"] {
+            let status =
+                serde_json::json!([{"name": "openshell/supervisor-vf", "ips": [unroutable]}]);
+            assert!(
+                supervisor_network_address(
+                    &[supervisor_pod(true, Some(status))],
+                    "openshell/supervisor-vf",
+                    "node-a"
+                )
+                .is_err(),
+                "{unroutable}"
+            );
+        }
+        assert_eq!(
+            qualified_network_attachment("supervisor-vf", "openshell"),
+            "openshell/supervisor-vf"
+        );
+        assert_eq!(
+            qualified_network_attachment("other/supervisor-vf", "openshell"),
+            "other/supervisor-vf"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_supervisor_lookup_lists_the_service_pods_on_the_workload_node() {
+        let pod = supervisor_pod(
+            true,
+            Some(serde_json::json!([
+                {"name": "openshell/supervisor-vf", "interface": "net1", "ips": ["192.168.100.2"]}
+            ])),
+        );
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let pod = pod.clone();
+            async move {
+                assert_eq!(request.method(), http::Method::GET);
+                assert_eq!(request.uri().path(), "/api/v1/namespaces/openshell/pods");
+                let query = request.uri().query().unwrap_or_default().to_string();
+                assert!(
+                    query.contains("labelSelector=app.kubernetes.io%2Fname%3Dsupervisor"),
+                    "{query}"
+                );
+                assert!(
+                    query.contains("fieldSelector=spec.nodeName%3Dnode-a"),
+                    "{query}"
+                );
+                Ok::<_, std::convert::Infallible>(kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "PodList",
+                        "metadata": {},
+                        "items": [pod]
+                    }),
+                ))
+            }
+        });
+        let client = Client::new(service, "openshell");
+        let driver = KubernetesComputeDriver {
+            client: client.clone(),
+            watch_client: client,
+            sandbox_api_version: Arc::new(OnceCell::new()),
+            lifecycle_gates: Arc::default(),
+            config: KubernetesComputeConfig::default(),
+            network_trust_bundle: None,
+            operator_allowlist: None,
+            shared_supervisor: None,
+            warm_supervision: None,
+        };
+        let target = SharedSupervisorTarget {
+            namespace: "openshell".to_string(),
+            authority: "openshell-supervisor.openshell.svc:5500".to_string(),
+            address: "10.96.0.10:5500".parse().unwrap(),
+            selector: BTreeMap::from([(
+                "app.kubernetes.io/name".to_string(),
+                "supervisor".to_string(),
+            )]),
+        };
+        let network = crate::PodNetwork {
+            network_attachment: "supervisor-vf".to_string(),
+            resource: None,
+        };
+        assert_eq!(
+            driver
+                .node_supervisor_network_address(&target, &network, "node-a")
+                .await
+                .unwrap(),
+            std::net::IpAddr::from([192, 168, 100, 2])
+        );
+    }
+
+    #[test]
+    fn supervisor_network_address_fails_without_one_agreed_address() {
+        let no_ready = supervisor_network_address(
+            &[supervisor_pod(false, None)],
+            "openshell/supervisor-vf",
+            "node-a",
+        )
+        .unwrap_err();
+        assert!(
+            no_ready.to_string().contains("no Ready supervisor"),
+            "{no_ready}"
+        );
+
+        let only_default = serde_json::json!([
+            {"name": "cluster-default", "interface": "eth0", "ips": ["10.244.1.5"], "default": true}
+        ]);
+        let two_addresses = serde_json::json!([
+            {"name": "openshell/supervisor-vf", "ips": ["192.168.100.2", "192.168.100.3"]}
+        ]);
+        for status in [None, Some(only_default), Some(two_addresses)] {
+            let error = supervisor_network_address(
+                &[supervisor_pod(true, status)],
+                "openshell/supervisor-vf",
+                "node-a",
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("no single IPv4 address"),
+                "{error}"
+            );
+        }
+
+        let address = |ip: &str| {
+            supervisor_pod(
+                true,
+                Some(serde_json::json!([{"name": "openshell/supervisor-vf", "ips": [ip]}])),
+            )
+        };
+        let disagree = supervisor_network_address(
+            &[address("192.168.100.2"), address("192.168.100.9")],
+            "openshell/supervisor-vf",
+            "node-a",
+        )
+        .unwrap_err();
+        assert!(
+            disagree.to_string().contains("different addresses"),
+            "{disagree}"
+        );
     }
 
     #[test]

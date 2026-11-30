@@ -675,6 +675,15 @@ annotation domains, which would let a sandbox creator add a network interface
 the enforcer doesn't own. The gateway reads the mode and the
 resolvers through `ComputeDriverFactory::native_network`.
 
+With `external_enforcer.network.supervisor`, the boundary listener dials the workload
+node's supervisor at its address on that network, with the runtime port,
+instead of the Service `ClusterIP`. The TLS authority stays the Service name.
+The driver reads the address after scheduling from the `network-status` of the
+node's Ready supervisor Pods. Each Ready Pod must report the same single
+routable IPv4 address, or the launch fails. Because the address is part of the
+boundary config, the driver writes the bootstrap Secret then too, and the
+workload Pod waits in `ContainerCreating` until it exists.
+
 ## Driver Config
 
 Following RFC 0006, this driver accepts the selected

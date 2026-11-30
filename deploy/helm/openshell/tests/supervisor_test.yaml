@@ -1182,6 +1182,92 @@ tests:
             - key: nvidia.com/gpu
               operator: Exists
               effect: NoSchedule
+  - it: renders the external enforcer driver table
+    template: templates/gateway-config.yaml
+    set:
+      externalEnforcer: &externalEnforcer
+        enabled: true
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            resource: example.com/sandbox-vf
+            nameservers: ["192.168.100.1"]
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'external_enforcer = \{ network = \{ sandbox = \{ nameservers = \["192.168.100.1"\], network_attachment = "openshell/sandbox-vf", resource = "example.com/sandbox-vf" \} \} \}'
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'shared_supervisor = \{[^\n]*enforcer'
+  - it: requires the sandbox network
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer.network.sandbox.networkAttachment is required
+  - it: requires the sandbox network nameservers
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer.network.sandbox.nameservers is required
+  - it: requires the node topology with an external enforcer
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer: *externalEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer requires supervisor_topology=node
+  - it: refuses an external_enforcer table in gatewayConfig
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+          external_enforcer:
+    asserts:
+      - failedTemplate:
+          errorPattern: external_enforcer is rendered by the chart
+  - it: refuses a flattened external_enforcer table in gatewayConfig
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+        openshell.drivers.kubernetes.external_enforcer.network.sandbox:
+          network_attachment: openshell/sandbox-vf
+    asserts:
+      - failedTemplate:
+          errorPattern: external_enforcer is rendered by the chart
+  - it: renders no external_enforcer table without an external enforcer
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: external_enforcer
   - it: keeps node-topology runtimes on their node and renders no disruption budget
     template: templates/supervisor-service.yaml
     set:
@@ -1230,3 +1316,137 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor_topology=node does not support upstream proxy settings
+  - it: attaches node supervisors to the external enforcer's supervisor network
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer: &supervisorNetworkEnforcer
+        enabled: true
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+          supervisor:
+            networkAttachment: openshell/supervisor-vf
+            resource: example.com/supervisor-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["k8s.v1.cni.cncf.io/networks"]
+          value: openshell/supervisor-vf@net1
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests["example.com/supervisor-vf"]
+          value: "1"
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits["example.com/supervisor-vf"]
+          value: "1"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_INTERFACE
+            value: net1
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+  - it: adds the supervisor network resource to the configured resources
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        resources:
+          requests:
+            cpu: 250m
+          limits:
+            memory: 1536Mi
+      externalEnforcer: *supervisorNetworkEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 250m
+              example.com/supervisor-vf: "1"
+            limits:
+              memory: 1536Mi
+              example.com/supervisor-vf: "1"
+  - it: renders the supervisor network into the driver config
+    template: templates/gateway-config.yaml
+    set:
+      externalEnforcer: *supervisorNetworkEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'supervisor = \{ network_attachment = "openshell/supervisor-vf", resource = "example.com/supervisor-vf" \}'
+  - it: keeps node supervisors on the Pod network without a supervisor network
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+      - notExists:
+          path: spec.template.spec.containers[0].resources
+  - it: ignores the supervisor network values without an external enforcer
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        network:
+          supervisor:
+            networkAttachment: openshell/supervisor-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+  - it: rejects a supervisor network with the app listener
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer: *supervisorNetworkEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+        openshell.supervisor.app_listener:
+          enabled: true
+          domain: services.example.com
+        openshell.drivers.kubernetes.sandbox_runtime.app_listener:
+          tls_secret_name: app-tls
+    asserts:
+      - failedTemplate:
+          errorMessage: externalEnforcer.network.supervisor does not support the supervisor app listener
+  - it: rejects a supervisor network resource without an attachment
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+          supervisor:
+            resource: example.com/supervisor-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorMessage: externalEnforcer.network.supervisor.resource requires externalEnforcer.network.supervisor.networkAttachment

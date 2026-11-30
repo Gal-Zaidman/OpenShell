@@ -89,6 +89,48 @@ tests:
             verbs:
               - get
         documentIndex: 0
+  - it: lets the gateway list Pods only with a supervisor pod network
+    template: templates/peer-role.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+          supervisor:
+            networkAttachment: openshell/supervisor-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - ""
+            resources:
+              - pods
+            verbs:
+              - list
+        documentIndex: 0
+  - it: grants no Pod list without a supervisor pod network
+    template: templates/peer-role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - ""
+            resources:
+              - pods
+            verbs:
+              - list
+        documentIndex: 0
   - it: lets the gateway replace only the supervisor token in its Secret
     template: templates/peer-role.yaml
     set:

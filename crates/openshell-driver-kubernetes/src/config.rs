@@ -351,6 +351,11 @@ pub struct ExternalEnforcerNetwork {
     /// The only network of every new workload Pod, with its device requested
     /// on the agent container.
     pub sandbox: SandboxNetwork,
+    /// Additional network sandbox runtimes reach the node supervisor on. The
+    /// driver gives each runtime the address of its node's supervisor on this
+    /// network instead of the Service `ClusterIP`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<PodNetwork>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +396,9 @@ impl ExternalEnforcerConfig {
                      than once"
                 ));
             }
+        }
+        if let Some(supervisor) = &self.network.supervisor {
+            supervisor.validate("external_enforcer.network.supervisor")?;
         }
         Ok(())
     }
@@ -815,6 +823,15 @@ impl KubernetesComputeConfig {
             return Err("external_enforcer requires supervisor_topology=node".into());
         }
         enforcer.validate()?;
+        // App endpoints require the advertised runtime address to be the Pod
+        // IP, which the supervisor network attachment replaces.
+        if enforcer.network.supervisor.is_some() && self.sandbox_runtime.app_listener.common.enabled
+        {
+            return Err(
+                "external_enforcer.network.supervisor does not support the supervisor app listener"
+                    .into(),
+            );
+        }
         if let Some(entry) = self.allowed_pod_annotations.iter().find(|entry| {
             let key = entry.strip_suffix("/*").unwrap_or(entry);
             let domain = key.split_once('/').map_or(key, |(domain, _)| domain);
@@ -1811,6 +1828,10 @@ mod tests {
             network_attachment = "openshell/sandbox-vf"
             resource = "example.com/vf"
             nameservers = ["192.168.100.1", "fd00::1"]
+
+            [external_enforcer.network.supervisor]
+            network_attachment = "openshell/supervisor-vf"
+            resource = "example.com/supervisor-vf"
             "#
         ))
         .unwrap()
@@ -1830,6 +1851,13 @@ mod tests {
         );
         assert_eq!(config.sandbox_nameservers(), enforcer.nameservers());
         assert_eq!(config.sandbox_network_resource(), Some("example.com/vf"));
+        assert_eq!(
+            enforcer.network.supervisor,
+            Some(PodNetwork {
+                network_attachment: "openshell/supervisor-vf".to_string(),
+                resource: Some("example.com/supervisor-vf".to_string()),
+            })
+        );
         assert!(
             KubernetesComputeConfig::default()
                 .external_enforcer()
@@ -1841,6 +1869,15 @@ mod tests {
                 .is_empty()
         );
 
+        let mut without_supervisor_network = config.clone();
+        without_supervisor_network
+            .external_enforcer
+            .as_mut()
+            .unwrap()
+            .network
+            .supervisor = None;
+        without_supervisor_network.validate_configuration().unwrap();
+
         let mut gateway = config.clone();
         gateway.supervisor_topology = Some(SupervisorTopology::Gateway);
         let error = gateway.validate_configuration().unwrap_err();
@@ -1848,10 +1885,23 @@ mod tests {
         let dedicated = KubernetesComputeConfig {
             supervisor_topology: None,
             shared_supervisor: None,
-            ..config
+            ..config.clone()
         };
         let error = dedicated.validate_configuration().unwrap_err();
         assert!(error.contains("supervisor_topology=node"), "{error}");
+
+        let mut app_listener = without_supervisor_network;
+        app_listener.sandbox_runtime.app_listener.tls_secret_name = "app-tls".into();
+        app_listener.sandbox_runtime.app_listener.common =
+            openshell_core::app_listener::AppListenerConfig {
+                base_url: Some("https://services.example.com".into()),
+                enabled: true,
+                port: 9443,
+            };
+        app_listener.validate_configuration().unwrap();
+        app_listener.external_enforcer = config.external_enforcer.clone();
+        let error = app_listener.validate_configuration().unwrap_err();
+        assert!(error.contains("app listener"), "{error}");
     }
 
     #[test]
@@ -1903,6 +1953,12 @@ mod tests {
                 "{error}"
             );
             assert!(error.contains(message), "{error}");
+            let error = with(&|enforcer| enforcer.supervisor = Some(network.clone())).unwrap_err();
+            assert!(
+                error.contains("external_enforcer.network.supervisor"),
+                "{error}"
+            );
+            assert!(error.contains(message), "{error}");
         }
 
         let error = with(&|network| network.sandbox.nameservers.clear()).unwrap_err();
@@ -1940,6 +1996,7 @@ mod tests {
             &["external_enforcer"][..],
             &["external_enforcer", "network"],
             &["external_enforcer", "network", "sandbox"],
+            &["external_enforcer", "network", "supervisor"],
         ] {
             let mut value = base.clone();
             let mut table = &mut value;
