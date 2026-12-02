@@ -22,9 +22,11 @@ use crate::proto::SandboxInstanceAssignment;
 
 /// Largest launch material one assignment may carry.
 pub const MAX_LAUNCH_MATERIAL_BYTES: usize = 256 * 1024;
-/// Largest total of the additional CA bundle and supervisor OTLP TLS files
-/// that shared launch material carries, leaving the rest of
-/// [`MAX_LAUNCH_MATERIAL_BYTES`] to the launch credentials.
+/// Largest gateway-wide trust and telemetry data in shared launch material.
+///
+/// Counts the JSON-encoded additional CA bundle and supervisor OTLP headers and
+/// TLS files, leaving the rest of [`MAX_LAUNCH_MATERIAL_BYTES`] to the launch
+/// credentials.
 pub const MAX_SHARED_TRUST_MATERIAL_BYTES: usize = 192 * 1024;
 /// Time a shared supervisor gives a withdrawn sandbox instance's workload to
 /// stop before cancelling the instance.

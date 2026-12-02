@@ -279,7 +279,7 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
                 network_trust,
                 context
                     .otlp_config()
-                    .map_or(0, OtlpConfig::supervisor_tls_bytes),
+                    .map_or(0, OtlpConfig::supervisor_launch_bytes),
             )
             .await
         } else if context.gateway_tls_enabled() && context.gateway_launch_signing_enabled() {

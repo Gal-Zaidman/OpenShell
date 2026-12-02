@@ -1236,7 +1236,7 @@ impl KubernetesComputeDriver {
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
         supervision: SharedSupervision,
         network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
-        supervisor_otlp_tls_bytes: usize,
+        supervisor_otlp_launch_bytes: usize,
     ) -> Result<Self, KubernetesDriverError> {
         if config.shared_supervisor.is_none() {
             return Err(KubernetesDriverError::Precondition(
@@ -1246,7 +1246,7 @@ impl KubernetesComputeDriver {
         }
         validate_shared_network_trust_bundle(
             network_trust_bundle.as_ref(),
-            supervisor_otlp_tls_bytes,
+            supervisor_otlp_launch_bytes,
         )?;
         Self::build(config, shutdown_rx, Some(supervision), network_trust_bundle).await
     }
@@ -6199,18 +6199,28 @@ struct SharedInstanceSecretRecord {
     warm: bool,
 }
 
+/// Check at startup that the additional CA and the supervisor OTLP headers and
+/// TLS files, JSON-encoded as in each launch bundle, leave room for the
+/// per-generation launch data.
 fn validate_shared_network_trust_bundle(
     bundle: Option<&NetworkSupervisorTrustBundle>,
-    otlp_tls_bytes: usize,
+    supervisor_otlp_launch_bytes: usize,
 ) -> Result<(), KubernetesDriverError> {
     let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
     let Some(bundle) = bundle else {
         return Ok(());
     };
-    let total = bundle.pem().len() + otlp_tls_bytes;
+    let encoded_ca = std::str::from_utf8(bundle.pem())
+        .ok()
+        .and_then(|pem| serde_json::to_vec(pem).ok())
+        .ok_or_else(|| {
+            KubernetesDriverError::Precondition("additional_ca_bundle is not UTF-8 PEM".to_string())
+        })?
+        .len();
+    let total = encoded_ca.saturating_add(supervisor_otlp_launch_bytes);
     if total > limit {
         return Err(KubernetesDriverError::Precondition(format!(
-            "the network supervisor additional destination CA and supervisor OTLP TLS files total {total} bytes, more than the {limit}-byte limit with a shared supervisor topology"
+            "additional_ca_bundle and the supervisor OTLP headers and TLS files take {total} bytes of shared launch data, more than the {limit}-byte limit with a shared supervisor topology"
         )));
     }
     Ok(())
@@ -10024,26 +10034,62 @@ mod tests {
     #[test]
     fn shared_topology_bounds_the_additional_ca_bundle() {
         let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
-        let bundle_of = |len: usize| {
+        let bundle = |pem: Vec<u8>| {
             NetworkSupervisorTrustBundle::new(
-                vec![b'a'; len],
+                pem,
+                1,
+                "sha256:fixture",
+                PathBuf::from("/gateway-state/ca.crt"),
+            )
+        };
+        let bundle_of = |len: usize| bundle(vec![b'a'; len]);
+        let refused = |result: Result<(), KubernetesDriverError>| {
+            matches!(result, Err(KubernetesDriverError::Precondition(message))
+                if message.contains("additional_ca_bundle"))
+        };
+        // The JSON string quotes take two bytes of the budget.
+        let quotes = 2;
+
+        assert!(validate_shared_network_trust_bundle(None, 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(None, limit + 1).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&bundle_of(limit - quotes)), 0).is_ok());
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes + 1)),
+            0
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes - 10)),
+            11
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle(vec![0xff; 16])),
+            0
+        )));
+    }
+
+    #[test]
+    fn shared_topology_budgets_the_encoded_additional_ca_bundle() {
+        let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+        let bundle = |pem: Vec<u8>| {
+            NetworkSupervisorTrustBundle::new(
+                pem,
                 1,
                 "sha256:fixture",
                 PathBuf::from("/gateway-state/ca.crt"),
             )
         };
 
-        assert!(validate_shared_network_trust_bundle(None, 0).is_ok());
-        assert!(validate_shared_network_trust_bundle(None, limit + 1).is_ok());
-        assert!(validate_shared_network_trust_bundle(Some(&bundle_of(limit)), 0).is_ok());
-        assert!(matches!(
-            validate_shared_network_trust_bundle(Some(&bundle_of(limit + 1)), 0),
-            Err(KubernetesDriverError::Precondition(_))
-        ));
-        assert!(matches!(
-            validate_shared_network_trust_bundle(Some(&bundle_of(limit - 10)), 11),
-            Err(KubernetesDriverError::Precondition(_))
-        ));
+        // Each newline encodes as two bytes, so a bundle within the raw cap
+        // can exceed it once encoded.
+        let newlines = bundle(vec![b'\n'; limit / 2]);
+        assert!(newlines.pem().len() <= limit);
+        assert!(validate_shared_network_trust_bundle(Some(&newlines), 0).is_err());
+
+        // A CA within the raw cap with roughly 24 KiB of headers on each of
+        // the three supervisor exports.
+        let ca = bundle(vec![b'a'; 185 * 1024]);
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 3 * 24 * 1024).is_err());
     }
 
     #[test]
