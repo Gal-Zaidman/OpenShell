@@ -52,7 +52,7 @@ fn driver() -> Result<&'static str, String> {
 
 const MISMATCH_HOST: &str = "mismatch.openshell.internal";
 
-fn write_policy(port: u16) -> Result<NamedTempFile, String> {
+fn write_policy(port: u16, untrusted_port: u16) -> Result<NamedTempFile, String> {
     let mut file = NamedTempFile::new().map_err(|error| format!("create policy: {error}"))?;
     let policy = format!(
         r#"version: 1
@@ -75,6 +75,13 @@ network_policies:
     endpoints:
       - host: host.openshell.internal
         port: {port}
+        path: /**
+        protocol: rest
+        access: full
+        enforcement: enforce
+        allowed_ips: ["10.0.0.0/8", "172.0.0.0/8", "192.168.0.0/16", "fc00::/7"]
+      - host: host.openshell.internal
+        port: {untrusted_port}
         path: /**
         protocol: rest
         access: full
@@ -1041,7 +1048,7 @@ fn python_binary_for_driver(driver: &str) -> &'static str {
     }
 }
 
-fn hostname_validation_script(matching_host: &str, port: u16) -> String {
+fn hostname_validation_script(matching_host: &str, port: u16, untrusted_port: u16) -> String {
     format!(
         r#"
 import json
@@ -1052,6 +1059,7 @@ import time
 import urllib.request
 
 port = {port}
+untrusted_port = {untrusted_port}
 matching_host = {matching_host:?}
 mismatch_host = {MISMATCH_HOST:?}
 
@@ -1083,7 +1091,22 @@ finally:
     sock.close()
 print("hostname-mismatch-rejected", flush=True)
 
-# 3. Public roots must keep validating alongside the destination CA.
+# 3. The destination CA adds trust only for its own issuer: the same
+# policy-permitted hostname, signed by another CA, must not validate. The
+# proxy drops the connection once upstream verification fails, so any
+# failure that never returns the fixture body counts.
+try:
+    with urllib.request.urlopen(
+        "https://" + matching_host + ":%d/" % untrusted_port, timeout=30
+    ) as response:
+        body = response.read()
+except Exception:
+    pass
+else:
+    sys.exit("an endpoint signed by an untrusted CA was accepted: %r" % (body,))
+print("untrusted-issuer-rejected", flush=True)
+
+# 4. Public roots must keep validating alongside the destination CA.
 with urllib.request.urlopen("https://example.com/", timeout=30) as response:
     response.read()
 print("public-root-trusted", flush=True)
@@ -1102,10 +1125,14 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
         .expect("wrapper must export OPENSHELL_E2E_ADDITIONAL_CA_PORT")
         .parse::<u16>()
         .expect("additional CA fixture port must be numeric");
-    let policy = write_policy(port).expect("write additional CA e2e policy");
+    let untrusted_port = std::env::var("OPENSHELL_E2E_ADDITIONAL_CA_UNTRUSTED_PORT")
+        .expect("wrapper must export OPENSHELL_E2E_ADDITIONAL_CA_UNTRUSTED_PORT")
+        .parse::<u16>()
+        .expect("untrusted CA fixture port must be numeric");
+    let policy = write_policy(port, untrusted_port).expect("write additional CA e2e policy");
     let policy_path = policy.path().to_str().expect("policy path must be UTF-8");
     let matching_url = format!("https://host.openshell.internal:{port}/");
-    let script = hostname_validation_script("host.openshell.internal", port);
+    let script = hostname_validation_script("host.openshell.internal", port, untrusted_port);
 
     let mut sandbox = SandboxGuard::create_keep_with_args(
         &["--policy", policy_path],
@@ -1116,6 +1143,7 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
     .expect("create sandbox using configured destination CA");
     assert!(sandbox.create_output.contains("matching-host-trusted"));
     assert!(sandbox.create_output.contains("hostname-mismatch-rejected"));
+    assert!(sandbox.create_output.contains("untrusted-issuer-rejected"));
     assert!(sandbox.create_output.contains("public-root-trusted"));
     // Reaching the workload command and then using sandbox exec below requires
     // the supervisor's independently configured gateway callback mTLS path.

@@ -133,7 +133,7 @@ e2e_start_additional_ca_fixture() {
   local fixture_log=$2
   local pid_var=$3
   local port_var=$4
-  local fixture_pid fixture_port
+  local fixture_pid fixture_port untrusted_port
 
   mkdir -p "${fixture_dir}"
   (
@@ -160,19 +160,33 @@ EOF
       -CA "${fixture_dir}/ca.crt" -CAkey "${fixture_dir}/ca.key" \
       -CAcreateserial -out "${fixture_dir}/server.crt" -days 1 \
       -extfile "${fixture_dir}/server.ext" >/dev/null 2>&1
+    # The same hostname signed by a CA the gateway never trusts.
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+      -out "${fixture_dir}/untrusted-ca.key" >/dev/null 2>&1
+    openssl req -x509 -new -key "${fixture_dir}/untrusted-ca.key" \
+      -out "${fixture_dir}/untrusted-ca.crt" -days 1 \
+      -subj '/CN=OpenShell additional CA e2e untrusted' \
+      -addext 'basicConstraints=critical,CA:TRUE' \
+      -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1
+    openssl x509 -req -in "${fixture_dir}/server.csr" \
+      -CA "${fixture_dir}/untrusted-ca.crt" -CAkey "${fixture_dir}/untrusted-ca.key" \
+      -CAcreateserial -out "${fixture_dir}/untrusted-server.crt" -days 1 \
+      -extfile "${fixture_dir}/server.ext" >/dev/null 2>&1
   )
 
   fixture_port="$(e2e_pick_port)"
+  untrusted_port="$(e2e_pick_port)"
   python3 -u - "${fixture_port}" \
     "${fixture_dir}/server.crt" "${fixture_dir}/server.key" \
+    "${untrusted_port}" "${fixture_dir}/untrusted-server.crt" \
     >"${fixture_log}" 2>&1 <<'PY' &
 import http.server
 import ssl
 import sys
+import threading
 
 port = int(sys.argv[1])
-context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-context.load_cert_chain(sys.argv[2], sys.argv[3])
+untrusted_port = int(sys.argv[4])
 
 class Server(http.server.ThreadingHTTPServer):
     def handle_error(self, request, client_address):
@@ -191,10 +205,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-server = Server(('0.0.0.0', port), Handler)
-server.socket = context.wrap_socket(server.socket, server_side=True)
+def serve(listen_port, cert):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, sys.argv[3])
+    server = Server(('0.0.0.0', listen_port), Handler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    return server
+
+trusted = serve(port, sys.argv[2])
+untrusted = serve(untrusted_port, sys.argv[5])
+threading.Thread(target=untrusted.serve_forever, daemon=True).start()
 print('additional-ca-server-listening', flush=True)
-server.serve_forever()
+trusted.serve_forever()
 PY
   fixture_pid=$!
   printf -v "${pid_var}" '%s' "${fixture_pid}"
@@ -206,8 +228,10 @@ PY
       echo "ERROR: additional CA HTTPS fixture exited before becoming ready" >&2
       return 1
     fi
-    if curl -kfsS --max-time 2 "https://127.0.0.1:${fixture_port}/" >/dev/null 2>&1; then
+    if curl -kfsS --max-time 2 "https://127.0.0.1:${fixture_port}/" >/dev/null 2>&1 \
+      && curl -kfsS --max-time 2 "https://127.0.0.1:${untrusted_port}/" >/dev/null 2>&1; then
       export OPENSHELL_E2E_ADDITIONAL_CA_PORT="${fixture_port}"
+      export OPENSHELL_E2E_ADDITIONAL_CA_UNTRUSTED_PORT="${untrusted_port}"
       export OPENSHELL_E2E_ADDITIONAL_CA_CERT="${fixture_dir}/ca.crt"
       return 0
     fi

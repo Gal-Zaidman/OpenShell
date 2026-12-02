@@ -107,6 +107,10 @@ OPENSHELL_E2E_KUBE_IMAGE_PULL_SECRET=e2e-regcred \
   mise run e2e:kubernetes:shared-supervisor
 ```
 
+`mise run e2e:kubernetes:additional-ca-shared` runs the additional destination
+CA e2e against the same one-member pool, delivering the CA in each sandbox's
+launch material instead of a ConfigMap mount.
+
 `mise run e2e:kubernetes:shared-supervisor-spiffe` installs pinned SPIRE charts
 (`ci/values-spire-broker-stack.yaml`) and the `openshell.gateway.spiffe_broker`
 overlay (`ci/values-supervisor-spiffe.yaml`). It exercises provider exchange and
