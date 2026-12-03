@@ -62,14 +62,14 @@ impl SupervisorTokenAuthenticator {
         self
     }
 
-    /// The node the supervisor's Pod runs on, or `None` for a supervisor
-    /// that sent no identity token where none is required. Resolved only
-    /// after the supervisor token verified, so callers without it can't
-    /// trigger a `TokenReview`.
+    /// The node the supervisor's Pod runs on and when its identity token
+    /// expires, or `None` for a supervisor that sent no identity token where
+    /// none is required. Resolved only after the supervisor token verified,
+    /// so callers without it can't trigger a `TokenReview`.
     async fn resolve_identity(
         &self,
         headers: &http::HeaderMap,
-    ) -> Result<Option<String>, AuthRejection> {
+    ) -> Result<Option<(String, Option<i64>)>, AuthRejection> {
         let refuse = |reason, message: &str| {
             AuthRejection::new(
                 AuthMechanism::SupervisorToken,
@@ -115,12 +115,14 @@ impl SupervisorTokenAuthenticator {
                     "supervisor identity token is invalid",
                 )
             })?;
-        identity.node_name.map(Some).ok_or_else(|| {
+        let node = identity.node_name.ok_or_else(|| {
             refuse(
                 AuthFailureReason::InvalidCredential,
                 "supervisor identity token names an unscheduled pod",
             )
-        })
+        })?;
+        // The resolver verified this token, so its `exp` is the API server's.
+        Ok(Some((node, openshell_core::jwt::parse_exp_secs(token))))
     }
 }
 
@@ -149,14 +151,22 @@ impl Authenticator for SupervisorTokenAuthenticator {
             return Ok(Authentication::NotApplicable);
         }
         let authenticated = self.authority.verify_supervisor_token(token)?;
-        let node = self.resolve_identity(headers).await?;
+        let identity = self.resolve_identity(headers).await?;
+        // The stream ends when either token expires, so it never outlives
+        // the Pod that proved the node.
+        let expires_at = identity
+            .as_ref()
+            .and_then(|(_, identity_expires_at)| *identity_expires_at)
+            .map_or(authenticated.expires_at, |identity_expires_at| {
+                authenticated.expires_at.min(identity_expires_at)
+            });
         Ok(Authentication::Accepted(Principal::Supervisor(
             SupervisorPrincipal {
                 identity: HostIdentity {
                     subject: authenticated.subject,
                     token_id: authenticated.token_id.to_string(),
-                    expires_at: authenticated.expires_at,
-                    node,
+                    expires_at,
+                    node: identity.map(|(node, _)| node),
                 },
             },
         )))
@@ -361,6 +371,45 @@ mod tests {
                 .is_err()
         );
         assert_eq!(resolver.seen_tokens.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn supervisor_streams_end_when_the_pod_identity_expires() {
+        use base64::Engine as _;
+
+        let gateway = authority("test-gateway");
+        let minted = gateway
+            .mint_supervisor_token(Duration::from_mins(15))
+            .unwrap();
+        let identity_token = |exp: i64| {
+            let encode = |value: serde_json::Value| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+            };
+            format!(
+                "{}.{}.signature",
+                encode(serde_json::json!({"alg": "RS256"})),
+                encode(serde_json::json!({"exp": exp}))
+            )
+        };
+        let expires_at = |exp: i64| {
+            let mut headers = headers(minted.token.expose_secret());
+            headers.insert(
+                HOST_IDENTITY_TOKEN_HEADER,
+                identity_token(exp).parse().unwrap(),
+            );
+            let authenticator = accepting(gateway.clone());
+            async move {
+                match authenticator.authenticate(&headers, ATTACH).await.unwrap() {
+                    Authentication::Accepted(Principal::Supervisor(supervisor)) => {
+                        supervisor.identity.expires_at
+                    }
+                    other => panic!("unexpected outcome {other:?}"),
+                }
+            }
+        };
+        let earlier = minted.expires_at - 300;
+        assert_eq!(expires_at(earlier).await, earlier);
+        assert_eq!(expires_at(minted.expires_at + 300).await, minted.expires_at);
     }
 
     #[tokio::test]

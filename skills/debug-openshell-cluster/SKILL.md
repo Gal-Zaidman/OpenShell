@@ -1559,7 +1559,9 @@ and each Pod's member ID is its node name; see the
 A supervisor OOM-killed on a dense node needs larger `supervisor.resources`.
 The Sandbox's `openshell.ai/sandbox-runtime-node` annotation
 records its node. Until the workload Pod is scheduled, the runtime logs
-`Runtime-initiated control cannot reach the supervisor; retrying`.
+`Runtime-initiated control cannot reach the supervisor; retrying`. Shared
+supervisors in either topology reconnect about every 8 minutes, when their
+Pod identity token rotates; a repeated `gateway accepted the supervisor host` is expected.
 
 ```bash
 kubectl -n openshell get daemonset,pod -l app.kubernetes.io/component=supervisor -o wide
