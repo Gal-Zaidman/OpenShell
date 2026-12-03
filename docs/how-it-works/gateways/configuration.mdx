@@ -226,11 +226,13 @@ compute drivers reject this setting because the compute-driver protocol does
 not carry the normalized material.
 
 With a shared Kubernetes supervisor topology, each sandbox generation's launch
-material carries the bundle instead of a ConfigMap. The bundle, the headers and
-distinct TLS files (`ca_file`, `cert_file`, and `key_file`) of the supervisor
-OTLP exports, including headers the gateway reads from its environment, must
+material carries the bundle instead of a ConfigMap. The bundle, the headers of
+the supervisor OTLP exports, including headers the gateway reads from its
+environment, and their TLS files (`ca_file`, `cert_file`, and `key_file`) must
 total at most 192 KiB as encoded in the launch material, where each line break
-counts as two bytes. The gateway refuses a larger total at startup. The rest of
+counts as two bytes. Exports with the same three files count them once; a CA
+file shared by exports with different client certificates counts once for each
+export. The gateway refuses a larger total at startup. The rest of
 the 256 KiB launch limit holds each generation's credentials. Upgrade
 the shared supervisors before you configure the bundle, because older
 supervisors refuse launch material that carries it. To downgrade, remove the
