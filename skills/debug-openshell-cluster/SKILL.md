@@ -1557,6 +1557,13 @@ With `supervisor_topology = "node"`, `<release>-supervisor` is a DaemonSet
 and each Pod's member ID is its node name; see the
 [per-node supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-node).
 A supervisor OOM-killed on a dense node needs larger `supervisor.resources`.
+Each node supervisor accepts `supervisor.pool.maxInstancesPerMember`
+sandboxes, 300 unless set; a release switched to this topology with
+`--reuse-values` keeps the earlier chart's 128 (`max_instances_per_member` in
+`gateway.toml` shows it). `supervisor.updateStrategy.maxUnavailable` sets how
+many supervisors a rollout replaces at once, and
+`supervisor.priorityClassName: system-node-critical` has other Pods preempted
+or evicted before the supervisor.
 The Sandbox's `openshell.ai/sandbox-runtime-node` annotation
 records its node. Until the workload Pod is scheduled, the runtime logs
 `Runtime-initiated control cannot reach the supervisor; retrying`. Shared
