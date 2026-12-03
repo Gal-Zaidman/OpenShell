@@ -1774,6 +1774,7 @@ impl SupervisorPool {
     /// [`Self::remove_stale_candidates`]). A recording whose reservation is
     /// fenced or withdrawn first fails and deletes its own material; a
     /// failure to do so leaves the candidate for collection to retry.
+    #[cfg(test)]
     async fn record_assignment(
         &self,
         assignment: &SandboxInstanceAssignment,
@@ -1787,6 +1788,7 @@ impl SupervisorPool {
     /// ([`RecordPhase::Published`] or [`RecordPhase::Admitting`]). An
     /// admitting record keeps its material candidate, which this recording
     /// reports; a published one releases it.
+    #[cfg(test)]
     async fn record_assignment_as(
         &self,
         assignment: &SandboxInstanceAssignment,
