@@ -678,7 +678,7 @@ Three values set how many sandboxes the cluster can run:
 
 | Value | Default | Range | Meaning |
 |---|---|---|---|
-| `supervisor.pool.maxInstancesPerMember` | `128` | `1` to `1024` | Sandboxes one supervisor runs. |
+| `supervisor.pool.maxInstancesPerMember` | `128` (`300` with `supervisor_topology: node`) | `1` to `1024` | Sandboxes one supervisor runs. |
 | `supervisor.pool.maxMembersPerGateway` | `32` | `1` or more | Supervisors one gateway replica serves. |
 | `replicaCount` | `1` | | Gateway replicas. |
 
@@ -757,12 +757,16 @@ supervisor:
 ```
 
 The chart renders no PodDisruptionBudget or HPA for the DaemonSet and ignores
-`supervisor.replicas`. It also ignores `supervisor.pool.maxInstancesPerMember`
-and sets each supervisor's cap to 1024, so a supervisor accepts every sandbox
-the kubelet admits on its node. Size `supervisor.resources` for the kubelet's
-`maxPods` on your sandbox nodes. When a node's supervisor restarts, its sandboxes pause
-until the replacement attaches within `supervisor.recoveryTimeoutSeconds`.
-A lost node takes its sandboxes with it.
+`supervisor.replicas`. Each supervisor accepts
+`supervisor.pool.maxInstancesPerMember` sandboxes, 300 by default in this
+topology; set it to at least the kubelet `maxPods` of your sandbox nodes
+(default 110; managed services set their own limit). Switching an existing
+release with `--reuse-values` keeps the earlier chart's 128; use
+`--reset-then-reuse-values`. Size `supervisor.resources` for the sandboxes
+per node. When a node's supervisor restarts, its sandboxes pause until the
+replacement attaches within `supervisor.recoveryTimeoutSeconds`. A rollout
+replaces `supervisor.updateStrategy.maxUnavailable` supervisors at once,
+default 1. A lost node takes its sandboxes with it.
 
 Switching `supervisor_topology` between `gateway` and `node` terminates
 running shared sandboxes at the recovery timeout. Restart them to run under

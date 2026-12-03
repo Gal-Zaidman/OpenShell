@@ -57,7 +57,7 @@ spec:
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 0
-      maxUnavailable: 1
+      maxUnavailable: {{ (.Values.supervisor.updateStrategy | default dict).maxUnavailable | default 1 }}
   {{- else }}
   # The replicas form a high-availability pool. Each instance lives in the
   # process hosting it; the pool rolls one member at a time, starting a new
@@ -86,10 +86,8 @@ spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
       enableServiceLinks: false
-      {{- if not $node }}
       # A stopping member announces that it is leaving, and the gateway moves
       # its instances to the remaining members before it exits.
-      {{- end }}
       terminationGracePeriodSeconds: 60
       {{- with ($imagePullSecrets | uniq) }}
       imagePullSecrets:
@@ -112,6 +110,9 @@ spec:
       {{- with .Values.supervisor.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.supervisor.priorityClassName }}
+      priorityClassName: {{ . }}
       {{- end }}
       containers:
         - name: supervisor

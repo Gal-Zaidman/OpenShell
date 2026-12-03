@@ -525,15 +525,12 @@ key, default, and optionally max.
 
 {{/*
 Most sandboxes one supervisor runs (supervisor.pool.maxInstancesPerMember).
-A node supervisor takes every sandbox the kubelet admits on its node, so the
-node topology always uses the largest cap.
+A node supervisor takes the sandboxes the kubelet admits on its node, so the
+node topology defaults to more than the kubelet's default maxPods.
 */}}
 {{- define "openshell.supervisorMaxInstancesPerMember" -}}
-{{- if include "openshell.supervisorNodeTopology" . -}}
-1024
-{{- else -}}
-{{- include "openshell.supervisorPoolLimit" (dict "root" . "key" "maxInstancesPerMember" "max" 1024 "default" 128) -}}
-{{- end -}}
+{{- $default := ternary 300 128 (eq (include "openshell.supervisorNodeTopology" .) "true") -}}
+{{- include "openshell.supervisorPoolLimit" (dict "root" . "key" "maxInstancesPerMember" "max" 1024 "default" $default) -}}
 {{- end }}
 
 {{/* Most supervisors one gateway replica serves (supervisor.pool.maxMembersPerGateway). */}}

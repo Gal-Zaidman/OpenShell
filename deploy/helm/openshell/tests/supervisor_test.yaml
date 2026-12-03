@@ -270,6 +270,9 @@ tests:
       - hasDocuments:
           count: 1
         template: templates/supervisor-service.yaml
+      - notExists:
+          path: spec.internalTrafficPolicy
+        template: templates/supervisor-service.yaml
       - hasDocuments:
           count: 1
         template: templates/supervisor-networkpolicy.yaml
@@ -987,24 +990,41 @@ tests:
           value: 512Mi
         template: templates/supervisor.yaml
         documentIndex: 0
-  - it: gives node supervisors the largest per-member cap
+  - it: defaults node supervisors to a cap of 300
     set:
-      supervisor:
-        pool:
-          maxInstancesPerMember: 16
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: node
     asserts:
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: '\[openshell\.gateway\.supervisor_pool\]\nmax_instances_per_member = 1024\n'
+          pattern: '\[openshell\.gateway\.supervisor_pool\]\nmax_instances_per_member = 300\n'
         template: templates/gateway-config.yaml
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
-            value: "1024"
+            value: "300"
+        template: templates/supervisor.yaml
+        documentIndex: 0
+  - it: keeps an explicit per-member cap in the node topology
+    set:
+      supervisor:
+        pool:
+          maxInstancesPerMember: 1000
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.supervisor_pool\]\nmax_instances_per_member = 1000\n'
+        template: templates/gateway-config.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
+            value: "1000"
         template: templates/supervisor.yaml
         documentIndex: 0
   - it: accepts a per-member cap of one sandbox
@@ -1087,20 +1107,6 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor.replicas (3) exceeds replicaCount (1) * supervisor.pool.maxMembersPerGateway (2) = 2; add gateway replicas or raise maxMembersPerGateway
-  - it: ignores supervisor.replicas when counting node-topology members
-    template: templates/supervisor.yaml
-    set:
-      supervisor:
-        replicas: 3
-        pool:
-          maxMembersPerGateway: 2
-      gatewayConfig:
-        openshell.drivers.kubernetes:
-          supervisor_topology: node
-    asserts:
-      - isKind:
-          of: DaemonSet
-        documentIndex: 0
   - it: rejects a supervisor HPA maximum above what the gateways serve
     template: templates/supervisor.yaml
     set:
@@ -1260,7 +1266,10 @@ tests:
     template: templates/supervisor.yaml
     set:
       supervisor:
+        # The node topology ignores replicas, which exceed the member limit.
         replicas: 3
+        pool:
+          maxMembersPerGateway: 2
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: node
@@ -1289,6 +1298,8 @@ tests:
           path: spec.template.spec.nodeSelector
       - notExists:
           path: spec.template.spec.tolerations
+      - notExists:
+          path: spec.template.spec.priorityClassName
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -1302,6 +1313,50 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: /var/run/secrets/openshell-supervisor/token
+  - it: replaces the configured share of node supervisors at once
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        updateStrategy:
+          maxUnavailable: 10%
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.updateStrategy.rollingUpdate
+          value:
+            maxSurge: 0
+            maxUnavailable: 10%
+  - it: replaces one node supervisor at once when values predate the update strategy
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        updateStrategy: null
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.updateStrategy.rollingUpdate
+          value:
+            maxSurge: 0
+            maxUnavailable: 1
+  - it: sets the node supervisor priority class
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        priorityClassName: system-node-critical
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: kind
+          value: DaemonSet
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: system-node-critical
   - it: places node supervisors on tainted and selected nodes
     template: templates/supervisor.yaml
     set:
@@ -1352,30 +1407,8 @@ tests:
         template: templates/supervisor-serviceaccount.yaml
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'shared_supervisor = \{ require_identity_token = false, runtime_port = 5500, service_account_name = "openshell-supervisor", service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
-        template: templates/gateway-config.yaml
-      - matchRegex:
-          path: data["gateway.toml"]
           pattern: 'supervisor_topology = "node"'
         template: templates/gateway-config.yaml
-  - it: keeps the gateway topology a Deployment unbound to nodes
-    template: templates/supervisor.yaml
-    set:
-      gatewayConfig:
-        openshell.drivers.kubernetes:
-          supervisor_topology: gateway
-    asserts:
-      - equal:
-          path: kind
-          value: Deployment
-        template: templates/supervisor.yaml
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --node-supervisor
-        template: templates/supervisor.yaml
-      - notExists:
-          path: spec.internalTrafficPolicy
-        template: templates/supervisor-service.yaml
   - it: rejects autoscaling in the node topology
     template: templates/supervisor.yaml
     set:
