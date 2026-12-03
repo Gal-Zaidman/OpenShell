@@ -80,8 +80,9 @@ pub struct HostIdentity {
     pub subject: String,
     /// `jti` of the supervisor token.
     pub token_id: String,
-    /// `exp` of the supervisor token (Unix seconds). The gateway ends the
-    /// stream when it passes; the host reconnects with a renewed token.
+    /// The earlier `exp` of the supervisor token and the identity token
+    /// (Unix seconds). The gateway ends the stream when it passes; the host
+    /// reconnects with renewed tokens.
     pub expires_at: i64,
     /// Node the host's identity token proves its Pod runs on.
     pub node: Option<String>,
@@ -1455,7 +1456,7 @@ impl SupervisorHostController {
                 }
                 _ = superseded.changed() => return,
                 () = &mut credential_expiry => {
-                    tracing::info!(session = session_id, "supervisor token expired; closing the stream for reconnection");
+                    tracing::info!(session = session_id, "supervisor credential expired; closing the stream for reconnection");
                     return;
                 }
             }

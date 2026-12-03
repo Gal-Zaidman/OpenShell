@@ -192,8 +192,8 @@ control listener: it dials the gateway and receives its assignments from it.
   user, operator, and peer credentials are refused on it. The host re-reads
   the file on every connection attempt and treats a missing, malformed, or
   expired token as a reason to retry later, and the gateway ends a stream
-  when the token that opened it expires, so the host reconnects with the
-  renewed one. The host never acts with any other identity and has no
+  when the token or the Pod identity token that opened it expires, so the
+  host reconnects with the renewed ones. The host never acts with any other identity and has no
   Kubernetes API access. Beside the token, the host sends its Pod's projected
   `ServiceAccount` token (audience `openshell-supervisor`) from
   `--identity-token-file` (`OPENSHELL_SUPERVISOR_IDENTITY_TOKEN_FILE`) in the
