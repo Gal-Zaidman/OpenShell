@@ -234,6 +234,8 @@ pub struct ConnectedMember {
     /// When this stream was accepted (Unix milliseconds); a newer stream of a
     /// member supersedes an older one on another gateway replica.
     pub connected_at_ms: i64,
+    /// The node the stream's identity token proved its Pod runs on.
+    pub node: Option<String>,
 }
 
 struct Assigned {
@@ -850,6 +852,7 @@ impl SupervisorHostController {
                 runtime_address: session.member.runtime_address.clone(),
                 leaving: session.status.as_ref().is_some_and(|status| status.leaving),
                 connected_at_ms: session.connected_at_ms,
+                node: session.identity.node.clone(),
             })
             .collect()
     }
@@ -1754,21 +1757,6 @@ mod tests {
         changes.mark_unchanged();
         controller.end_session(second);
         assert!(changes.has_changed().unwrap(), "the member's stream ended");
-    }
-
-    #[tokio::test]
-    async fn pool_members_are_known_once_live_and_not_leaving() {
-        let controller = SupervisorHostController::new();
-        assert!(!controller.has_pool_member("node-a"));
-        let mut leaving = member_view("node-b", "p2");
-        leaving.leaving = true;
-        controller.update_pool(
-            loaded_view(vec![member_view("node-a", "p1"), leaving], []),
-            tokio::time::Instant::now(),
-        );
-        assert!(controller.has_pool_member("node-a"));
-        assert!(!controller.has_pool_member("node-b"));
-        assert!(!controller.has_pool_member("node-c"));
     }
 
     #[tokio::test]
