@@ -766,7 +766,18 @@ release with `--reuse-values` keeps the earlier chart's 128; use
 per node. When a node's supervisor restarts, its sandboxes pause until the
 replacement attaches within `supervisor.recoveryTimeoutSeconds`. A rollout
 replaces `supervisor.updateStrategy.maxUnavailable` supervisors at once,
-default 1. A lost node takes its sandboxes with it.
+default 1. A lost node takes its sandboxes with it. Set
+`supervisor.priorityClassName: system-node-critical` so other Pods are
+preempted or evicted before the supervisor. Clusters that limit critical
+priority classes to `kube-system` need a ResourceQuota that allows it in the
+release namespace.
+
+To run many sandboxes per node, also check these limits:
+
+- If your CNI allocates from each node's Pod CIDR, a `/24` holds about 250
+  Pods.
+- Each node runs one pool member, so keep `replicaCount` ×
+  `supervisor.pool.maxMembersPerGateway` at or above your sandbox node count.
 
 Switching `supervisor_topology` between `gateway` and `node` terminates
 running shared sandboxes at the recovery timeout. Restart them to run under
