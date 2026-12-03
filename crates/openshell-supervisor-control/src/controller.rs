@@ -1757,6 +1757,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pool_members_are_known_once_live_and_not_leaving() {
+        let controller = SupervisorHostController::new();
+        assert!(!controller.has_pool_member("node-a"));
+        let mut leaving = member_view("node-b", "p2");
+        leaving.leaving = true;
+        controller.update_pool(
+            loaded_view(vec![member_view("node-a", "p1"), leaving], []),
+            tokio::time::Instant::now(),
+        );
+        assert!(controller.has_pool_member("node-a"));
+        assert!(!controller.has_pool_member("node-b"));
+        assert!(!controller.has_pool_member("node-c"));
+    }
+
+    #[tokio::test]
     async fn a_member_snapshot_does_not_grow_with_the_pool() {
         use prost::Message as _;
 

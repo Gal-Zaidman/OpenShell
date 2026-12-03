@@ -4267,6 +4267,28 @@ impl KubernetesComputeDriver {
         else {
             return;
         };
+        // The node's supervisor may start with the workload, as on a new node.
+        if let GenerationLaunchTarget::Shared { shared, .. } = &generation.target {
+            let controller = shared.supervision().controller();
+            while !controller.pool_view().is_some_and(|view| {
+                view.members
+                    .iter()
+                    .any(|member| member.member_id == node && !member.leaving)
+            }) {
+                if tokio::time::Instant::now() >= deadline {
+                    warn!(
+                        sandbox = cr_name,
+                        node,
+                        "no supervisor attached on the node within the bootstrap grace; the stale bootstrap will be rolled back"
+                    );
+                    return;
+                }
+                tokio::time::sleep_until(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_secs(1)),
+                )
+                .await;
+            }
+        }
         let _guard = self
             .lifecycle_gates
             .gate_for(&generation.sandbox_id)
@@ -10354,6 +10376,26 @@ mod tests {
         )
     }
 
+    /// Make the pool view hold exactly the supervisors of `nodes`.
+    fn attach_node_supervisors(shared: &SharedSupervisor, nodes: &[&str]) {
+        let members = nodes
+            .iter()
+            .map(|node| openshell_supervisor_control::MemberView {
+                member_id: (*node).to_string(),
+                process_id: format!("{node}-process"),
+                runtime_address: "10.0.0.1:5500".to_string(),
+                leaving: false,
+            })
+            .collect();
+        shared.supervision().controller().update_pool(
+            openshell_supervisor_control::PoolView {
+                members,
+                ..Default::default()
+            },
+            tokio::time::Instant::now(),
+        );
+    }
+
     /// Durable pool records that accept every launch.
     #[derive(Debug)]
     struct AcceptingPlacement;
@@ -10540,6 +10582,7 @@ mod tests {
             .shared_supervisor
             .clone()
             .unwrap_or_else(scheduled_shared_supervisor);
+        attach_node_supervisors(&shared, &["node-a"]);
         PreparedGeneration {
             namespace: "openshell".to_string(),
             cr_name: "sandbox-cr".to_string(),
@@ -10756,6 +10799,62 @@ mod tests {
         let generation = scheduled_generation(&driver);
         launch_scheduled(&driver, generation).await;
         assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_launch_waits_for_its_node_supervisor() {
+        let now = openshell_core::time::now_ms();
+        let (driver, steps, _bodies) = scripted_driver(
+            managed_config(&[]),
+            vec![
+                (
+                    http::Method::GET,
+                    WORKLOAD_PODS_PATH,
+                    bound_workload_pods_json(),
+                ),
+                (
+                    http::Method::GET,
+                    SCHEDULED_SANDBOX_PATH,
+                    scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Releasing, now),
+                ),
+            ],
+        );
+        let generation = scheduled_generation(&driver);
+        let GenerationLaunchTarget::Shared { shared, .. } = &generation.target else {
+            unreachable!();
+        };
+        let shared = shared.clone();
+        attach_node_supervisors(&shared, &["node-b"]);
+        let launch = tokio::spawn({
+            let driver = driver.clone();
+            async move { launch_scheduled(&driver, generation).await }
+        });
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        // Still waiting: the sandbox was not read yet.
+        assert_eq!(steps.lock().unwrap().len(), 1);
+        attach_node_supervisors(&shared, &["node-a", "node-b"]);
+        launch.await.unwrap();
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_launch_leaves_a_node_without_supervisor_to_the_reaper() {
+        let (driver, steps, bodies) = scripted_driver(
+            managed_config(&[]),
+            vec![(
+                http::Method::GET,
+                WORKLOAD_PODS_PATH,
+                bound_workload_pods_json(),
+            )],
+        );
+        let generation = scheduled_generation(&driver);
+        let GenerationLaunchTarget::Shared { shared, .. } = &generation.target else {
+            unreachable!();
+        };
+        attach_node_supervisors(shared, &[]);
+        launch_scheduled(&driver, generation).await;
+        assert!(steps.lock().unwrap().is_empty());
+        assert!(bodies.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

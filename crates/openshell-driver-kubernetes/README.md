@@ -487,13 +487,16 @@ scheduled on the node it claims as its pool member ID.
 
 - **Placement.** The driver removes the scheduling gate and returns from
   create or restart before it assigns the instance. The bootstrap task watches
-  the workload Pod and launches on the node in its `spec.nodeName`. A Pod that
-  is deleted or replaced, or a node supervisor that refuses the instance, rolls
-  the bootstrap back. So does a Pod that isn't scheduled within
-  `runtime_bootstrap_grace_seconds`.
+  the workload Pod, waits for the supervisor of the node in its `spec.nodeName`
+  to join the pool, and launches there. A Pod that is deleted or replaced, or a
+  node supervisor that refuses the instance, rolls the bootstrap back. So does
+  a Pod that isn't scheduled, or a node supervisor that doesn't join, within
+  `runtime_bootstrap_grace_seconds`. Each launch write re-checks that the
+  Sandbox still awaits this launch, so a stop, delete, or newer attempt served
+  by another gateway replica wins.
   The Sandbox's `openshell.ai/sandbox-runtime-node` annotation records the
-  pinned node, and its topology annotation reads `node`. The bootstrap Secret
-  exists before the gate is removed; until the launch places the route, the supervisor refuses the runtime's dials and the
+  pinned node. The bootstrap Secret exists before the gate is removed; until the
+  launch places the route, the supervisor refuses the runtime's dials and the
   workload does not start.
 - **Recovery and takeover.** Recovery reads the node annotation and skips a
   node-topology generation that lacks one. Placement, takeover, and recovery
