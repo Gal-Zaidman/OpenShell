@@ -491,7 +491,10 @@ scheduled on the node it claims as its pool member ID.
   to join the pool, and launches there. A Pod that is deleted or replaced, or a
   node supervisor that refuses the instance, rolls the bootstrap back. So does
   a Pod that isn't scheduled, or a node supervisor that doesn't join, within
-  `runtime_bootstrap_grace_seconds`. Each launch write re-checks that the
+  `runtime_bootstrap_grace_seconds`. A failed create first records its cause
+  in `openshell.ai/sandbox-runtime-launch-failure`, reported as a terminal
+  `Ready=False` (`SandboxRuntimeLaunchFailed`), and the reaper deletes it on
+  its next pass. Each launch write re-checks that the
   Sandbox still awaits this launch, so a stop, delete, or newer attempt served
   by another gateway replica wins.
   The Sandbox's `openshell.ai/sandbox-runtime-supervisor-member` annotation
