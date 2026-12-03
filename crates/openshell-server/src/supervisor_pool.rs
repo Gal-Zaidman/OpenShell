@@ -185,6 +185,10 @@ struct MemberPayload {
     #[serde(default)]
     connected_at_ms: i64,
     gateway_replica: String,
+    /// The node the member's identity token proved, on whichever replica
+    /// serves its stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
 }
 
 /// A pool member whose record is live.
@@ -195,6 +199,8 @@ pub struct LiveMember {
     pub runtime_address: String,
     pub leaving: bool,
     pub gateway_replica: String,
+    /// The node the member's identity token proved.
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,7 +659,8 @@ fn ring_of(members: &[LiveMember]) -> GatewayRing {
 /// Only members with fewer than `max_instances` routes, or already charged
 /// for this one, are listed; the owner change itself re-checks room
 /// atomically. `charges` counts the routes each member is charged for and
-/// lists them. With `pinned`, only that member is listed.
+/// lists them. With `pinned`, only that member is listed, and only when its
+/// identity token proved it runs on that node.
 #[allow(clippy::too_many_arguments)]
 fn candidates<'a>(
     ring: &GatewayRing,
@@ -669,8 +676,9 @@ fn candidates<'a>(
 
     let routes_of = |member: &LiveMember| charges.get(&member.member_id);
     let has_room = |member: &&LiveMember| {
-        pinned.is_none_or(|pinned| member.member_id == pinned)
-            && !member.leaving
+        pinned.is_none_or(|pinned| {
+            member.member_id == pinned && member.node.as_deref() == Some(pinned)
+        }) && !member.leaving
             && routes_of(member)
                 .is_none_or(|routes| routes.contains(route) || routes.len() < max_instances)
     };
@@ -1163,6 +1171,7 @@ impl SupervisorPool {
             leaving: member.leaving,
             connected_at_ms: member.connected_at_ms,
             gateway_replica: self.replica_id.clone(),
+            node: member.node.clone(),
         };
         let bytes = serde_json::to_vec(&payload)
             .map_err(|error| PersistenceError::Encode(error.to_string()))?;
@@ -1319,6 +1328,7 @@ impl SupervisorPool {
                 runtime_address: payload.runtime_address,
                 leaving: payload.leaving,
                 gateway_replica: payload.gateway_replica,
+                node: payload.node,
             });
         }
         members.sort_by(|left, right| left.member_id.cmp(&right.member_id));
@@ -1726,22 +1736,10 @@ impl SupervisorPool {
     async fn record_assignment(
         &self,
         assignment: &SandboxInstanceAssignment,
-        member: Option<&str>,
     ) -> Result<AssignmentRecord, String> {
-        self.record_assignment_as(assignment, RecordPhase::Published, member)
+        self.record_assignment_as(assignment, RecordPhase::Published)
             .await
             .map(|recording| recording.record)
-    }
-
-    /// Record a launched instance as [`RecordPhase::Admitting`], for its
-    /// launch to admit onto a member.
-    async fn record_admitting(
-        &self,
-        assignment: &SandboxInstanceAssignment,
-        member: Option<&str>,
-    ) -> Result<Recording, String> {
-        self.record_assignment_as(assignment, RecordPhase::Admitting, member)
-            .await
     }
 
     /// [`Self::record_assignment`], publishing the record as `phase`
@@ -1752,9 +1750,8 @@ impl SupervisorPool {
         &self,
         assignment: &SandboxInstanceAssignment,
         phase: RecordPhase,
-        member: Option<&str>,
     ) -> Result<Recording, String> {
-        self.record_assignment_scoped(assignment, phase, member, None)
+        self.record_assignment_scoped(assignment, phase, None, None)
             .await
     }
 
@@ -2276,32 +2273,25 @@ impl SupervisorPool {
             pinned,
         );
         let no_room = || {
-            pinned.map_or_else(
-                || {
-                    warn!(max_instances, "every supervisor is at its sandbox limit");
-                    CAPACITY_REACHED.to_string()
-                },
-                |member| {
-                    format!(
-                        "the shared supervisor {member:?} is not attached or has no room for another sandbox"
-                    )
-                },
-            )
+            if let Some(member) = pinned {
+                return format!(
+                    "the shared supervisor {member:?} is not attached or has no room for another sandbox"
+                );
+            }
+            warn!(max_instances, "every supervisor is at its sandbox limit");
+            CAPACITY_REACHED.to_string()
         };
         if targets.is_empty() {
             return Err(no_room());
         }
-        let recording = if preparation.is_some() {
-            self.record_assignment_scoped(
+        let recording = self
+            .record_assignment_scoped(
                 assignment,
                 RecordPhase::Admitting,
                 pinned,
                 preparation.map(|(workspace, pool)| (workspace, request.auth_epoch, pool)),
             )
-            .await?
-        } else {
-            self.record_admitting(assignment, pinned).await?
-        };
+            .await?;
         if assignment.prepared
             && self.load_material(&recording.record.payload).await? != assignment.launch_material
         {
@@ -3063,6 +3053,7 @@ impl SupervisorPool {
                 runtime_address: payload.runtime_address,
                 leaving: payload.leaving,
                 gateway_replica: payload.gateway_replica,
+                node: payload.node,
             });
         Ok(takeover_cause(owner, member.as_ref()))
     }
@@ -3607,9 +3598,14 @@ impl InstancePlacement for PoolPlacement {
     ) -> PlacementFuture {
         let pool = self.0.clone();
         Box::pin(detached(async move {
-            pool.record_assignment(&assignment, member.as_deref())
-                .await
-                .map(drop)
+            pool.record_assignment_scoped(
+                &assignment,
+                RecordPhase::Published,
+                member.as_deref(),
+                None,
+            )
+            .await
+            .map(drop)
         }))
     }
 }
@@ -3809,6 +3805,7 @@ mod tests {
                 runtime_address: "10.0.0.1:5500".to_string(),
                 leaving,
                 connected_at_ms: now_ms(),
+                node: Some(member_id.to_string()),
             })
             .await
             .unwrap();
@@ -4352,7 +4349,7 @@ mod tests {
             // recorded owners.
             ("rt-route-b000", "sandbox-b"),
         ] {
-            pool.record_assignment(&assignment(route, sandbox, "generation-1"), None)
+            pool.record_assignment(&assignment(route, sandbox, "generation-1"))
                 .await
                 .unwrap();
         }
@@ -4441,7 +4438,7 @@ mod tests {
             ("rt-route-c000", "sandbox-c"),
             ("rt-route-d000", "sandbox-d"),
         ] {
-            pool.record_assignment(&assignment(route, sandbox, "generation-1"), None)
+            pool.record_assignment(&assignment(route, sandbox, "generation-1"))
                 .await
                 .unwrap();
         }
@@ -4598,14 +4595,11 @@ mod tests {
 
         // Recording the generation again keeps the first record and material;
         // another generation on its route is refused.
-        other.record_assignment(&launched, None).await.unwrap();
+        other.record_assignment(&launched).await.unwrap();
         assert_eq!(fixture.credentials.stored_credential_count(), Some(1));
         assert!(
             other
-                .record_assignment(
-                    &assignment("rt-route-a000", "sandbox-a", "generation-2"),
-                    None
-                )
+                .record_assignment(&assignment("rt-route-a000", "sandbox-a", "generation-2"))
                 .await
                 .is_err()
         );
@@ -4636,8 +4630,8 @@ mod tests {
         let (first, second) = (fixture.replica("gw-a"), fixture.replica("gw-b"));
         let instance = assignment("rt-route-a000", "sandbox-a", "generation-1");
         let results: [_; 2] = tokio::join!(
-            first.record_assignment(&instance, None),
-            second.record_assignment(&instance, None)
+            first.record_assignment(&instance),
+            second.record_assignment(&instance)
         )
         .into();
         // One recording reserves the route and publishes; the other finds the
@@ -4672,7 +4666,7 @@ mod tests {
         let (staged, publish) = pool.pause_next_recording_after_staging();
         let recording = {
             let (pool, instance) = (pool.clone(), instance.clone());
-            tokio::spawn(async move { pool.record_assignment(&instance, None).await })
+            tokio::spawn(async move { pool.record_assignment(&instance).await })
         };
         staged.await.unwrap();
         // The instance is withdrawn while it is being recorded: removing its
@@ -4707,7 +4701,7 @@ mod tests {
         let (staged, publish) = pool.pause_next_recording_after_staging();
         let recording = {
             let (pool, instance) = (pool.clone(), instance.clone());
-            tokio::spawn(async move { pool.record_assignment(&instance, None).await })
+            tokio::spawn(async move { pool.record_assignment(&instance).await })
         };
         staged.await.unwrap();
         // Staged and unpublished: material stored, candidate written, the
@@ -4767,7 +4761,7 @@ mod tests {
         let (staged, publish) = pool.pause_next_recording_after_staging();
         let recording = {
             let (pool, instance) = (pool.clone(), instance.clone());
-            tokio::spawn(async move { pool.record_assignment(&instance, None).await })
+            tokio::spawn(async move { pool.record_assignment(&instance).await })
         };
         staged.await.unwrap();
         // The recording outlives its reservation's grace: a pass fences it and
@@ -4783,7 +4777,7 @@ mod tests {
         assert!(fixture.instance("rt-route-a000").await.is_none());
         assert_eq!(fixture.credentials.stored_credential_count(), Some(0));
         // The route can be recorded again.
-        let record = pool.record_assignment(&instance, None).await.unwrap();
+        let record = pool.record_assignment(&instance).await.unwrap();
         assert_eq!(
             pool.load_material(&record.payload).await.unwrap(),
             instance.launch_material
@@ -4800,8 +4794,7 @@ mod tests {
         let record_paused = |pool: Arc<SupervisorPool>| {
             let (staged, publish) = pool.pause_next_recording_after_staging();
             let instance = instance.clone();
-            let recording =
-                tokio::spawn(async move { pool.record_assignment(&instance, None).await });
+            let recording = tokio::spawn(async move { pool.record_assignment(&instance).await });
             (staged, publish, recording)
         };
         // The first recording stalls after staging and is fenced; its
@@ -5762,6 +5755,7 @@ mod tests {
             runtime_address: "10.0.0.1:5500".to_string(),
             leaving: false,
             connected_at_ms,
+            node: Some(member_id.to_string()),
         }
     }
 
@@ -6282,6 +6276,7 @@ mod tests {
             runtime_address: "10.0.0.1:5500".to_string(),
             leaving,
             gateway_replica: String::new(),
+            node: None,
         };
         assert_eq!(takeover_cause(&owner, None), Some("expired"));
         assert_eq!(
@@ -6306,6 +6301,7 @@ mod tests {
             runtime_address: "10.0.0.1:5500".to_string(),
             leaving,
             gateway_replica: String::new(),
+            node: Some(id.to_string()),
         }
     }
 
@@ -6374,6 +6370,26 @@ mod tests {
         assert!(pinned(charges(0, MEMBER_CAP), "m2").is_empty());
         assert!(pinned(charges(0, 0), "m3").is_empty());
         assert!(pinned(charges(0, 0), "m4").is_empty());
+        // A member that proved no node, or another one, never receives the
+        // node's instances.
+        for node in [None, Some("m1".to_string())] {
+            let members = [LiveMember {
+                node,
+                ..live_member("m2", false)
+            }];
+            let empty = BTreeMap::new();
+            let listed = candidates(
+                &ring,
+                &members,
+                &sandbox,
+                "rt-new",
+                &empty,
+                None,
+                MEMBER_CAP,
+                Some("m2"),
+            );
+            assert!(listed.is_empty());
+        }
     }
 
     #[test]
