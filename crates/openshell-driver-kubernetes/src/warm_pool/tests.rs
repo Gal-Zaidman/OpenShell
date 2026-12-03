@@ -1271,6 +1271,7 @@ fn mark_prepared_ready(driver: &KubernetesComputeDriver, prepared: &[WarmRuntime
                 auth_epoch: 1,
                 supervisor_instance_id: None,
                 takeover: None,
+                pinned_node: None,
             },
         );
         view.desired.insert(route.clone());

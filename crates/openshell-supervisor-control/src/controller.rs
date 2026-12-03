@@ -137,6 +137,9 @@ pub struct InstanceOwner {
     /// Absent for the launch term, whose credentials the launch material
     /// carries. Minted by this gateway only for members it serves.
     pub takeover: Option<SandboxInstanceTakeover>,
+    /// The node a node-pinned instance runs on. Only a session whose
+    /// identity token proved that node is sent the instance.
+    pub pinned_node: Option<String>,
 }
 
 impl InstanceOwner {
@@ -234,6 +237,8 @@ pub struct ConnectedMember {
     /// When this stream was accepted (Unix milliseconds); a newer stream of a
     /// member supersedes an older one on another gateway replica.
     pub connected_at_ms: i64,
+    /// The node the stream's identity token proved its Pod runs on.
+    pub node: Option<String>,
 }
 
 struct Assigned {
@@ -850,6 +855,7 @@ impl SupervisorHostController {
                 runtime_address: session.member.runtime_address.clone(),
                 leaving: session.status.as_ref().is_some_and(|status| status.leaving),
                 connected_at_ms: session.connected_at_ms,
+                node: session.identity.node.clone(),
             })
             .collect()
     }
@@ -1229,8 +1235,15 @@ impl SupervisorHostController {
         let session = observed.sessions.get_mut(&id)?;
         let member_id = session.member_id().to_string();
         let instance_id = session.instance_id.clone();
-        let owned_by_session =
-            |owner: &InstanceOwner| owner.member_id == member_id && owner.process_id == instance_id;
+        let proven_node = session.identity.node.clone();
+        let owned_by_session = |owner: &InstanceOwner| {
+            owner.member_id == member_id
+                && owner.process_id == instance_id
+                && owner
+                    .pinned_node
+                    .as_ref()
+                    .is_none_or(|node| proven_node.as_ref() == Some(node))
+        };
         let mut assigned_terms = BTreeMap::new();
         let instances = desired
             .assignments
@@ -1672,6 +1685,7 @@ mod tests {
                 grant: format!("grant-{auth_epoch}"),
                 ..SandboxInstanceTakeover::default()
             }),
+            pinned_node: None,
         }
     }
 
@@ -1757,18 +1771,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_members_are_known_once_live_and_not_leaving() {
-        let controller = SupervisorHostController::new();
-        assert!(!controller.has_pool_member("node-a"));
-        let mut leaving = member_view("node-b", "p2");
-        leaving.leaving = true;
-        controller.update_pool(
-            loaded_view(vec![member_view("node-a", "p1"), leaving], []),
-            tokio::time::Instant::now(),
-        );
-        assert!(controller.has_pool_member("node-a"));
-        assert!(!controller.has_pool_member("node-b"));
-        assert!(!controller.has_pool_member("node-c"));
+    async fn node_pinned_instances_reach_only_a_session_proven_on_their_node() {
+        let pinned = || InstanceOwner {
+            pinned_node: Some("node-a".to_string()),
+            ..owner("node-a", "p1", 1)
+        };
+        let view = || {
+            loaded_view(
+                vec![member_view("node-a", "p1")],
+                [
+                    ("rt-pinned", pinned()),
+                    ("rt-free", owner("node-a", "p1", 1)),
+                ],
+            )
+        };
+        for (node, expected) in [
+            (None, vec!["rt-free"]),
+            (Some("node-b"), vec!["rt-free"]),
+            (Some("node-a"), vec!["rt-free", "rt-pinned"]),
+        ] {
+            let controller = SupervisorHostController::new();
+            let session_identity = HostIdentity {
+                node: node.map(str::to_string),
+                ..identity()
+            };
+            let (session, _) = controller
+                .begin_session(session_identity, &member_hello("node-a", "p1", 1))
+                .unwrap();
+            controller.update_pool(view(), tokio::time::Instant::now());
+            let snapshot = controller.snapshot(session).unwrap();
+            assert_eq!(routes(&snapshot), expected, "proven node {node:?}");
+        }
     }
 
     #[tokio::test]

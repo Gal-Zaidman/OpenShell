@@ -1436,6 +1436,7 @@ impl SupervisorPool {
                         .as_ref()
                         .map_or(0, |written| written.resource_version),
                 },
+                record.payload.member_id.as_deref(),
             );
         }
         self.reconcile_requested.notify_one();
