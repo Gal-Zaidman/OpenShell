@@ -193,6 +193,24 @@ async fn preparation_inventory_is_scoped_durable_and_excludes_unadmitted_and_cla
 }
 
 #[tokio::test]
+async fn node_bound_pools_refuse_warm_preparation() {
+    let fixture = Fixture::new().await;
+    fixture.member("node-a", "p1", false).await;
+    let pool = fixture.replica("gateway-a");
+    pool.controller.bind_members_to_nodes();
+    let prepared = preparation(&fixture, "rt-prepared-0123456789").await;
+
+    let error = pool.prepare_runtime(prepared.clone()).await.unwrap_err();
+    assert!(error.contains("warm pools are not supported"), "{error}");
+    assert!(
+        pool.assignment(&prepared.registration.route)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn preparation_inventory_reports_the_original_process_availability() {
     let (fixture, pool, prepared) = setup().await;
     fixture.member("m1", "p1", true).await;
