@@ -2522,6 +2522,66 @@ async fn creates_a_unique_gated_runtime_and_reserves_before_releasing() {
 }
 
 #[tokio::test]
+async fn node_topology_reserves_on_the_scheduled_nodes_supervisor_once_it_attaches() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
+    driver.config.supervisor_topology = Some(SupervisorTopology::Node);
+    let error = driver.prepare_warm_runtime(&request()).await.unwrap_err();
+    assert!(error.to_string().contains("not scheduled yet"), "{error}");
+    assert!(!has_gate(&pod(&state.lock().unwrap())));
+    let inventory = driver.warm_runtime_inventory("team-a").await.unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        let (_, pod) = state
+            .objects
+            .iter_mut()
+            .find(|(path, _)| path.starts_with(PODS))
+            .unwrap();
+        pod["spec"]["nodeName"] = json!("node-a");
+    }
+    let error = driver.resume_warm_runtime(&inventory[0]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no supervisor attached on node node-a"),
+        "{error}"
+    );
+    {
+        let state = state.lock().unwrap();
+        assert!(state.preparations.is_empty());
+        assert!(!state.objects.keys().any(|path| path.starts_with(SECRETS)));
+    }
+    driver
+        .shared_supervisor
+        .as_ref()
+        .unwrap()
+        .supervision()
+        .controller()
+        .update_pool(
+            openshell_supervisor_control::PoolView {
+                members: vec![openshell_supervisor_control::MemberView {
+                    member_id: "node-a".into(),
+                    process_id: "node-a-process".into(),
+                    runtime_address: "10.0.0.1:5500".into(),
+                    leaving: false,
+                }],
+                ..Default::default()
+            },
+            tokio::time::Instant::now(),
+        );
+    let prepared = driver.resume_warm_runtime(&inventory[0]).await.unwrap();
+    assert!(prepared.resource.released);
+    let state = state.lock().unwrap();
+    assert_eq!(state.preparations.len(), 1);
+    assert_eq!(state.preparations[0].member.as_deref(), Some("node-a"));
+    let object = &state.objects[&format!("{SANDBOXES}/{}", prepared.resource.name)];
+    assert_eq!(
+        object["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_NODE],
+        "node-a"
+    );
+}
+
+#[tokio::test]
 async fn capacity_refusal_stays_gated_and_cannot_adopt_bootstrap_on_retry() {
     let state = Arc::new(Mutex::new(State {
         refuse_capacity: true,

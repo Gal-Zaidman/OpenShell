@@ -158,6 +158,11 @@ impl KubernetesComputeDriver {
             .ok_or_else(|| invalid("warm pool gateway coordination is missing"))
     }
 
+    /// Whether a spare's Pod is scheduled before its capacity reservation.
+    fn warm_schedules_first(&self) -> bool {
+        self.config.supervisor_topology == Some(SupervisorTopology::Node)
+    }
+
     /// Render the same canonical shape for preparation, claims and compatibility.
     fn warm_runtime_shape(
         &self,
@@ -604,7 +609,8 @@ impl KubernetesComputeDriver {
         let pod = self
             .wait_for_bootstrap_workload_pod(&pods, &resource.name, &resource.uid)
             .await?;
-        validate_pod(&pod, &object, &record)?;
+        let schedules_first = self.warm_schedules_first();
+        validate_pod(&pod, &object, &record, schedules_first)?;
         let pod_uid = pod
             .metadata
             .uid
@@ -616,6 +622,35 @@ impl KubernetesComputeDriver {
             object =
                 patch_annotations(&api.api, &object, serde_json::json!({POD_UID: pod_uid})).await?;
         }
+        // A node supervisor serves only its own node, so the scheduler picks the
+        // node before capacity is reserved. The missing bootstrap Secret keeps the
+        // ungated Pod from starting; a later pass resumes once it is bound.
+        let node = if schedules_first {
+            release_gate(&pods, &pod).await?;
+            let node = pod
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.node_name.clone())
+                .ok_or_else(|| {
+                    KubernetesDriverError::Precondition("warm Pod is not scheduled yet".into())
+                })?;
+            if !node_supervisor_attached(self.warm_supervision()?.controller(), &node) {
+                return Err(KubernetesDriverError::Precondition(format!(
+                    "no supervisor attached on node {node} yet"
+                )));
+            }
+            if annotation(&object, ANNOTATION_SANDBOX_RUNTIME_NODE).is_none() {
+                object = patch_annotations(
+                    &api.api,
+                    &object,
+                    serde_json::json!({ANNOTATION_SANDBOX_RUNTIME_NODE: node}),
+                )
+                .await?;
+            }
+            Some(node)
+        } else {
+            None
+        };
         let namespace = Api::<Namespace>::all(self.client.clone())
             .get(&resource.namespace)
             .await
@@ -639,7 +674,7 @@ impl KubernetesComputeDriver {
             pod_uid: pod_uid.into(),
             secret_name: names.sandbox_secret.clone(),
             session_id: record.session_id,
-            member: None,
+            member: node,
         };
         let verification_keys = gateway_verification_keys(&record.trust.verification_keys)?;
         let workload_identity = ResolvedWorkloadIdentity::new(
@@ -755,7 +790,7 @@ impl KubernetesComputeDriver {
             .get(&resource.name)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
-        validate_pod(&current_pod, &current, &record)?;
+        validate_pod(&current_pod, &current, &record, schedules_first)?;
         if current_pod.metadata.uid != pod.metadata.uid {
             return Err(invalid("warm Pod changed during preparation"));
         }
@@ -886,16 +921,20 @@ fn same_resource(left: &WarmRuntimeResource, right: &WarmRuntimeResource) -> boo
         && left.session_id == right.session_id
 }
 
+/// `schedules_first` admits a Pod released for scheduling before its
+/// capacity reservation, which the node topology requires.
 fn validate_pod(
     pod: &Pod,
     object: &DynamicObject,
     record: &Record,
+    schedules_first: bool,
 ) -> Result<(), KubernetesDriverError> {
     ensure_unclaimed(object)?;
     if pod.metadata.deletion_timestamp.is_some() {
         return Err(KubernetesDriverError::StalePreparation);
     }
-    if annotation(object, RELEASE_AUTHORIZED) != Some("true")
+    if !schedules_first
+        && annotation(object, RELEASE_AUTHORIZED) != Some("true")
         && pod
             .spec
             .as_ref()
@@ -924,7 +963,8 @@ fn validate_pod(
     // On retry after gate removal, check all other isolation fields using the
     // same admission validator. The immutable Pod UID was recorded before release.
     let mut validation = pod.clone();
-    if !has_gate(pod) && annotation(object, RELEASE_AUTHORIZED) == Some("true") {
+    if !has_gate(pod) && (schedules_first || annotation(object, RELEASE_AUTHORIZED) == Some("true"))
+    {
         validation
             .spec
             .as_mut()

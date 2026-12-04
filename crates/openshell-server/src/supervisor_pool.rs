@@ -2232,6 +2232,11 @@ impl SupervisorPool {
         preparation: Option<(&str, &str)>,
     ) -> Result<(), String> {
         let assignment = &request.assignment;
+        if self.refuses_unpinned(request.member.as_deref()) {
+            return Err(
+                "supervisor_topology = \"node\" places only instances pinned to their node's supervisor".into(),
+            );
+        }
         let members = self
             .live_members()
             .await
