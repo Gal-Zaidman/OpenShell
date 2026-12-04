@@ -763,8 +763,10 @@ If no node accepts the workload, or its node's supervisor does not attach,
 within `runtime_bootstrap_grace_seconds`, the gateway stops the restarted
 sandbox. A new sandbox, or one its node's supervisor refuses, enters `Error`
 with the cause, which `openshell sandbox create` reports, and is deleted
-within 30 seconds. A supervisor must run on
-every node that can host a sandbox. If sandbox templates tolerate node taints,
+within 30 seconds. The window, 300 seconds by default, includes adding a node
+and starting its supervisor, so raise it if a cluster autoscaler adds sandbox
+nodes slower than that. A supervisor must run on every node that can host a
+sandbox. If sandbox templates tolerate node taints,
 set the same tolerations in `supervisor.tolerations`; if they select a node pool, cover it with
 `supervisor.nodeSelector`. GPU nodes usually need:
 
