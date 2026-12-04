@@ -2528,7 +2528,19 @@ async fn node_topology_reserves_on_the_scheduled_nodes_supervisor_once_it_attach
     driver.config.supervisor_topology = Some(SupervisorTopology::Node);
     let error = driver.prepare_warm_runtime(&request()).await.unwrap_err();
     assert!(error.to_string().contains("not scheduled yet"), "{error}");
-    assert!(!has_gate(&pod(&state.lock().unwrap())));
+    {
+        let state = state.lock().unwrap();
+        assert!(!has_gate(&pod(&state)));
+        let (_, object) = state
+            .objects
+            .iter()
+            .find(|(path, _)| path.starts_with(SANDBOXES))
+            .unwrap();
+        assert!(
+            object["spec"]["podTemplate"]["spec"]["affinity"]["podAffinity"].is_object(),
+            "spares schedule only beside a node supervisor"
+        );
+    }
     let inventory = driver.warm_runtime_inventory("team-a").await.unwrap();
     {
         let mut state = state.lock().unwrap();

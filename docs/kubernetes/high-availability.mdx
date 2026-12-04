@@ -743,8 +743,7 @@ helm install openshell ./openshell -n openshell \
 
 With `supervisor_topology: node`, the chart runs the shared supervisor as a
 DaemonSet, and each sandbox is served by the supervisor on its workload's node.
-The scheduler picks the node. A sandbox never moves to another node's
-supervisor.
+A sandbox never moves to another node's supervisor.
 
 ```yaml
 gatewayConfig:
@@ -752,23 +751,16 @@ gatewayConfig:
     supervisor_topology: node
 ```
 
-Each supervisor's Pod-bound token also proves its node: the gateway accepts a
-supervisor only for the node that the token's Pod runs on. The ServiceAccount
-restriction above still applies: anyone who can create its Pods or tokens can
-claim any node. We recommend running the API server with the `Node` authorizer
-and the `NodeRestriction` admission plugin, so a compromised node's kubelet
-cannot obtain tokens for another node's supervisor.
+Each supervisor's Pod-bound token also proves its node, so the gateway accepts
+a supervisor only for its own node. Anyone who can create Pods or tokens for
+the supervisor ServiceAccount can still claim any node. We recommend the
+`Node` authorizer and the `NodeRestriction` admission plugin, so a compromised
+node's kubelet can't obtain tokens for another node's supervisor.
 
-If no node accepts the workload, or its node's supervisor does not attach,
-within `runtime_bootstrap_grace_seconds`, the gateway stops the restarted
-sandbox. A new sandbox, or one its node's supervisor refuses, enters `Error`
-with the cause, which `openshell sandbox create` reports, and is deleted
-within 30 seconds. The window, 300 seconds by default, includes adding a node
-and starting its supervisor, so raise it if a cluster autoscaler adds sandbox
-nodes slower than that. A supervisor must run on every node that can host a
-sandbox. If sandbox templates tolerate node taints,
-set the same tolerations in `supervisor.tolerations`; if they select a node pool, cover it with
-`supervisor.nodeSelector`. GPU nodes usually need:
+Sandbox Pods require a supervisor Pod on their node, so run a supervisor on
+every node that can host a sandbox. If sandbox templates tolerate node taints,
+set the same tolerations in `supervisor.tolerations`; if they select a node
+pool, cover it with `supervisor.nodeSelector`. GPU nodes usually need:
 
 ```yaml
 supervisor:
@@ -778,28 +770,29 @@ supervisor:
       effect: NoSchedule
 ```
 
+If a sandbox's workload isn't scheduled, or its node's supervisor doesn't
+attach, within `runtime_bootstrap_grace_seconds` (300 seconds by default), a
+new sandbox enters `Error` with the cause and is deleted, and a restarted one
+stops. The window includes adding a node and starting its supervisor, so raise
+it if a cluster autoscaler adds sandbox nodes more slowly.
+
+Each supervisor accepts `supervisor.pool.maxInstancesPerMember` sandboxes, 300
+by default in this topology; set it to at least the kubelet `maxPods` of your
+sandbox nodes. Switching an existing release with `--reuse-values` keeps the
+earlier default of 128; use `--reset-then-reuse-values`. Size
+`supervisor.resources` for the sandboxes per node, and keep `replicaCount` ×
+`supervisor.pool.maxMembersPerGateway` at or above your sandbox node count. If
+your CNI allocates from each node's Pod CIDR, a `/24` holds about 250 Pods.
+
 The chart renders no PodDisruptionBudget or HPA for the DaemonSet and ignores
-`supervisor.replicas`. Each supervisor accepts
-`supervisor.pool.maxInstancesPerMember` sandboxes, 300 by default in this
-topology; set it to at least the kubelet `maxPods` of your sandbox nodes
-(default 110; managed services set their own limit). Switching an existing
-release with `--reuse-values` keeps the earlier chart's 128; use
-`--reset-then-reuse-values`. Size `supervisor.resources` for the sandboxes
-per node. When a node's supervisor restarts, its sandboxes pause until the
-replacement attaches within `supervisor.recoveryTimeoutSeconds`. A rollout
-replaces `supervisor.updateStrategy.maxUnavailable` supervisors at once,
-default 1. A lost node takes its sandboxes with it. Set
-`supervisor.priorityClassName: system-node-critical` so other Pods are
-preempted or evicted before the supervisor. Clusters that limit critical
-priority classes to `kube-system` need a ResourceQuota that allows it in the
-release namespace.
-
-To run many sandboxes per node, also check these limits:
-
-- If your CNI allocates from each node's Pod CIDR, a `/24` holds about 250
-  Pods.
-- Each node runs one pool member, so keep `replicaCount` ×
-  `supervisor.pool.maxMembersPerGateway` at or above your sandbox node count.
+`supervisor.replicas`. A rollout replaces
+`supervisor.updateStrategy.maxUnavailable` supervisors at once, default 1. When
+a node's supervisor restarts, its sandboxes pause until the replacement
+attaches within `supervisor.recoveryTimeoutSeconds`. A lost node takes its
+sandboxes with it. Set `supervisor.priorityClassName: system-node-critical` so
+other Pods are preempted or evicted before the supervisor. Clusters that limit
+critical priority classes to `kube-system` need a ResourceQuota that allows it
+in the release namespace.
 
 Switching `supervisor_topology` between `gateway` and `node` terminates
 running shared sandboxes at the recovery timeout. Restart them to run under
