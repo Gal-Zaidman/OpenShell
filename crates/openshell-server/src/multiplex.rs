@@ -1200,13 +1200,11 @@ pub fn build_authenticator_chain(state: &ServerState) -> Option<AuthenticatorCha
         authenticators.push(driver);
     }
     if let Some(authority) = state.sandbox_session_jwt_authority.clone() {
-        let mut supervisor =
-            crate::auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone());
-        if let Some(resolver) = state.supervisor_identity_resolver.clone() {
-            supervisor =
-                supervisor.with_identity_resolver(resolver, state.supervisor_identity_required);
-        }
-        authenticators.push(Arc::new(supervisor));
+        authenticators.push(state.supervisor_authenticator.clone().unwrap_or_else(|| {
+            Arc::new(
+                crate::auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+            )
+        }));
         authenticators.push(Arc::new(
             crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator::new(
                 authority,
