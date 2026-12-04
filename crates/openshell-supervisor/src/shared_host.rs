@@ -1180,14 +1180,16 @@ pub struct GatewayLink {
     /// File holding this Pod's projected `ServiceAccount` token, which proves
     /// to the gateway that the supervisor token's holder is a supervisor Pod.
     /// Re-read on every connection attempt, as the kubelet rotates it.
-    pub identity_token_file: PathBuf,
+    pub identity_token_file: Option<PathBuf>,
 }
 
 impl GatewayLink {
-    fn read_identity_token(&self) -> Result<tonic::metadata::AsciiMetadataValue> {
+    fn read_identity_token(&self) -> Result<Option<tonic::metadata::AsciiMetadataValue>> {
         use miette::{IntoDiagnostic as _, WrapErr as _};
 
-        let path = &self.identity_token_file;
+        let Some(path) = &self.identity_token_file else {
+            return Ok(None);
+        };
         let contents = std::fs::read_to_string(path)
             .into_diagnostic()
             .wrap_err_with(|| format!("read identity token {}", path.display()))?;
@@ -1197,6 +1199,7 @@ impl GatewayLink {
         }
         token
             .parse()
+            .map(Some)
             .map_err(|_| miette::miette!("the identity token is not a valid header value"))
     }
 
@@ -1312,10 +1315,12 @@ impl GatewayConnector for GatewayLink {
                 .max_encoding_message_size(self.limits.max_host_message_bytes());
             let mut request =
                 tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(outbound));
-            request.metadata_mut().insert(
-                openshell_supervisor_control::HOST_IDENTITY_TOKEN_HEADER,
-                identity_token,
-            );
+            if let Some(identity_token) = identity_token {
+                request.metadata_mut().insert(
+                    openshell_supervisor_control::HOST_IDENTITY_TOKEN_HEADER,
+                    identity_token,
+                );
+            }
             let attach = client.attach(request);
             let response = tokio::time::timeout_at(deadline, attach)
                 .await

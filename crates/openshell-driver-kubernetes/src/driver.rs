@@ -1389,14 +1389,20 @@ impl KubernetesComputeDriver {
             .map(|(config, supervision)| SharedSupervisor::new(config, supervision));
         if let Some(shared) = &shared_supervisor {
             let node_topology = config.supervisor_topology == Some(SupervisorTopology::Node);
-            shared
-                .supervision()
-                .controller()
-                .require_host_identity(HostAccount {
-                    namespace: shared.config().service_namespace.clone(),
-                    service_account: shared.config().service_account_name.clone(),
-                    identity_required: shared.config().require_identity_token || node_topology,
-                });
+            if let Some(service_account) = shared.config().service_account_name.clone() {
+                shared
+                    .supervision()
+                    .controller()
+                    .require_host_identity(HostAccount {
+                        namespace: shared.config().service_namespace.clone(),
+                        service_account,
+                        identity_required: shared.config().require_identity_token || node_topology,
+                    });
+            } else {
+                warn!(
+                    "shared_supervisor.service_account_name is unset; the gateway accepts supervisor tokens without verifying the supervisor Pod"
+                );
+            }
             if node_topology {
                 shared.supervision().controller().bind_members_to_nodes();
             }
@@ -10483,7 +10489,7 @@ mod tests {
                 service_namespace: "openshell".to_string(),
                 runtime_port: 5500,
                 token_secret_name: "openshell-supervisor-token".to_string(),
-                service_account_name: "openshell-supervisor".to_string(),
+                service_account_name: Some("openshell-supervisor".to_string()),
                 require_identity_token: true,
             },
             SharedSupervision::new(),

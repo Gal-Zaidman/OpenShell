@@ -779,7 +779,7 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
         service_namespace: "openshell".into(),
         runtime_port: 5500,
         token_secret_name: "token".into(),
-        service_account_name: "supervisor".into(),
+        service_account_name: Some("supervisor".into()),
         require_identity_token: false,
     };
     let config = KubernetesComputeConfig {

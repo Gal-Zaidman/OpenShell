@@ -33,9 +33,7 @@ fn run_platform(args: crate::Args) -> Result<()> {
     let token_file = args
         .token_file
         .ok_or_else(|| miette::miette!("--token-file is required for --mode=shared"))?;
-    let identity_token_file = args
-        .identity_token_file
-        .ok_or_else(|| miette::miette!("--identity-token-file is required for --mode=shared"))?;
+    let identity_token_file = args.identity_token_file;
     let node_supervisor = args.node_supervisor;
     let runtime_listen = args
         .runtime_listen
