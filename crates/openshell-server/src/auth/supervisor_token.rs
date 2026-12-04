@@ -39,6 +39,8 @@ pub struct SupervisorTokenAuthenticator {
 }
 
 impl SupervisorTokenAuthenticator {
+    /// Accept supervisor tokens alone, with no node, and refuse an identity
+    /// token, which nothing can verify.
     pub fn new(authority: Arc<SandboxSessionJwtAuthority>) -> Self {
         Self {
             authority,
@@ -49,8 +51,7 @@ impl SupervisorTokenAuthenticator {
 
     /// Accept supervisor tokens only when the identity token in
     /// [`HOST_IDENTITY_TOKEN_HEADER`] resolves through `resolver`, or, unless
-    /// `required`, is absent. Without a resolver, every supervisor token is
-    /// refused.
+    /// `required`, is absent.
     #[must_use]
     pub fn with_identity_resolver(
         mut self,
@@ -77,17 +78,20 @@ impl SupervisorTokenAuthenticator {
                 tonic::Status::unauthenticated(message),
             )
         };
-        let Some(resolver) = &self.supervisor_identity else {
-            return Err(refuse(
-                AuthFailureReason::InvalidCredential,
-                "this gateway accepts no supervisor",
-            ));
-        };
-        let Some(token) = headers
+        let token = headers
             .get(HOST_IDENTITY_TOKEN_HEADER)
             .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
-        else {
+            .filter(|value| !value.is_empty());
+        let Some(resolver) = &self.supervisor_identity else {
+            if token.is_some() {
+                return Err(refuse(
+                    AuthFailureReason::InvalidCredential,
+                    "this gateway has no supervisor ServiceAccount to verify the identity token",
+                ));
+            }
+            return Ok(None);
+        };
+        let Some(token) = token else {
             if self.identity_required {
                 return Err(refuse(
                     AuthFailureReason::MissingCredential,
@@ -178,10 +182,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::auth::authenticator::{AuthFailureReason, AuthMechanism};
     use crate::auth::peer::test_support::FakeGatewayPeerResolver;
     use openshell_bootstrap::jwt::generate_jwt_key;
-
-    const ATTACH: &str = "/openshell.supervisor.host.v1.SupervisorHost/Attach";
 
     fn authority(gateway_id: &str) -> Arc<SandboxSessionJwtAuthority> {
         let material = generate_jwt_key().expect("jwt key");
@@ -206,6 +209,8 @@ mod tests {
         headers
     }
 
+    const ATTACH: &str = "/openshell.supervisor.host.v1.SupervisorHost/Attach";
+
     fn with_identity(token: &str) -> http::HeaderMap {
         let mut headers = headers(token);
         headers.insert(HOST_IDENTITY_TOKEN_HEADER, "pod-token".parse().unwrap());
@@ -222,21 +227,17 @@ mod tests {
         ))))
     }
 
-    fn accepting(gateway: Arc<SandboxSessionJwtAuthority>) -> SupervisorTokenAuthenticator {
-        SupervisorTokenAuthenticator::new(gateway)
-            .with_identity_resolver(resolving(Some("node-a")), true)
-    }
-
     #[tokio::test]
     async fn supervisor_tokens_authenticate_only_as_the_supervisor() {
+        let attach = "/openshell.supervisor.host.v1.SupervisorHost/Attach";
         let gateway = authority("test-gateway");
         let minted = gateway
             .mint_supervisor_token(Duration::from_mins(15))
             .expect("mint");
-        let authenticator = accepting(gateway.clone());
+        let authenticator = SupervisorTokenAuthenticator::new(gateway.clone());
 
         let accepted = authenticator
-            .authenticate(&with_identity(minted.token.expose_secret()), ATTACH)
+            .authenticate(&headers(minted.token.expose_secret()), attach)
             .await
             .expect("valid token");
         match accepted {
@@ -247,10 +248,16 @@ mod tests {
                 );
                 assert_eq!(supervisor.identity.token_id, minted.token_id.to_string());
                 assert_eq!(supervisor.identity.expires_at, minted.expires_at);
-                assert_eq!(supervisor.identity.node.as_deref(), Some("node-a"));
+                assert_eq!(supervisor.identity.node, None);
             }
             other => panic!("unexpected outcome {other:?}"),
         }
+        // Without a resolver, nothing can verify an identity token.
+        let unverifiable = authenticator
+            .authenticate(&with_identity(minted.token.expose_secret()), attach)
+            .await
+            .expect_err("an identity token nothing can verify must be refused");
+        assert_eq!(unverifiable.reason, AuthFailureReason::InvalidCredential);
 
         // Session tokens of the same authority, opaque bearers, and non-JWT
         // bearers fall through to the other authenticators.
@@ -265,7 +272,7 @@ mod tests {
         ] {
             assert!(matches!(
                 authenticator
-                    .authenticate(&with_identity(bearer), ATTACH)
+                    .authenticate(&headers(bearer), attach)
                     .await
                     .unwrap(),
                 Authentication::NotApplicable
@@ -285,23 +292,23 @@ mod tests {
             .mint_supervisor_token(Duration::from_mins(15))
             .unwrap();
         let rejection = authenticator
-            .authenticate(&with_identity(foreign.token.expose_secret()), ATTACH)
+            .authenticate(&headers(foreign.token.expose_secret()), attach)
             .await
             .expect_err("foreign key must be rejected");
         assert_eq!(rejection.mechanism, AuthMechanism::SupervisorToken);
         assert_eq!(rejection.reason, AuthFailureReason::InvalidCredential);
         assert_eq!(rejection.status.code(), tonic::Code::Unauthenticated);
         let other_gateway = authority("other-gateway");
-        let rejection = accepting(other_gateway.clone())
+        let rejection = SupervisorTokenAuthenticator::new(other_gateway.clone())
             .authenticate(
-                &with_identity(
+                &headers(
                     other_gateway
                         .mint_supervisor_token(Duration::from_mins(15))
                         .unwrap()
                         .token
                         .expose_secret(),
                 ),
-                ATTACH,
+                attach,
             )
             .await
             .expect("own token verifies");
@@ -318,13 +325,16 @@ mod tests {
         let authenticator = SupervisorTokenAuthenticator::new(gateway.clone())
             .with_identity_resolver(resolver.clone(), true);
 
-        assert!(matches!(
-            authenticator
-                .authenticate(&with_identity(minted.token.expose_secret()), ATTACH)
-                .await
-                .unwrap(),
-            Authentication::Accepted(_)
-        ));
+        match authenticator
+            .authenticate(&with_identity(minted.token.expose_secret()), ATTACH)
+            .await
+            .unwrap()
+        {
+            Authentication::Accepted(Principal::Supervisor(supervisor)) => {
+                assert_eq!(supervisor.identity.node.as_deref(), Some("node-a"));
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
         assert_eq!(*resolver.seen_tokens.lock().unwrap(), ["pod-token"]);
 
         let missing = authenticator
@@ -359,6 +369,12 @@ mod tests {
                 .await
                 .is_err()
         );
+        let unscheduled = SupervisorTokenAuthenticator::new(gateway.clone())
+            .with_identity_resolver(resolving(None), true)
+            .authenticate(&with_identity(minted.token.expose_secret()), ATTACH)
+            .await
+            .expect_err("an unscheduled pod proves no node");
+        assert_eq!(unscheduled.mechanism, AuthMechanism::SupervisorToken);
 
         // A forged supervisor token never reaches the resolver.
         let forged = authority("test-gateway")
@@ -397,7 +413,8 @@ mod tests {
                 HOST_IDENTITY_TOKEN_HEADER,
                 identity_token(exp).parse().unwrap(),
             );
-            let authenticator = accepting(gateway.clone());
+            let authenticator = SupervisorTokenAuthenticator::new(gateway.clone())
+                .with_identity_resolver(resolving(Some("node-a")), true);
             async move {
                 match authenticator.authenticate(&headers, ATTACH).await.unwrap() {
                     Authentication::Accepted(Principal::Supervisor(supervisor)) => {
@@ -410,35 +427,5 @@ mod tests {
         let earlier = minted.expires_at - 300;
         assert_eq!(expires_at(earlier).await, earlier);
         assert_eq!(expires_at(minted.expires_at + 300).await, minted.expires_at);
-    }
-
-    #[tokio::test]
-    async fn supervisor_tokens_are_refused_without_a_valid_pod_identity() {
-        let gateway = authority("test-gateway");
-        let minted = gateway
-            .mint_supervisor_token(Duration::from_mins(15))
-            .unwrap();
-        let headers = with_identity(minted.token.expose_secret());
-
-        let unconfigured = SupervisorTokenAuthenticator::new(gateway.clone())
-            .authenticate(&headers, ATTACH)
-            .await
-            .expect_err("a gateway without a supervisor account accepts no supervisor");
-        assert_eq!(unconfigured.reason, AuthFailureReason::InvalidCredential);
-
-        let unknown = SupervisorTokenAuthenticator::new(gateway.clone())
-            .with_identity_resolver(Arc::new(FakeGatewayPeerResolver::returning(Ok(None))), true)
-            .authenticate(&headers, ATTACH)
-            .await
-            .expect_err("an identity token for another account must be refused");
-        assert_eq!(unknown.reason, AuthFailureReason::InvalidCredential);
-        assert_eq!(unknown.status.code(), tonic::Code::Unauthenticated);
-
-        let unscheduled = SupervisorTokenAuthenticator::new(gateway)
-            .with_identity_resolver(resolving(None), true)
-            .authenticate(&headers, ATTACH)
-            .await
-            .expect_err("an unscheduled pod proves no node");
-        assert_eq!(unscheduled.mechanism, AuthMechanism::SupervisorToken);
     }
 }

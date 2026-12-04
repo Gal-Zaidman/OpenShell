@@ -192,20 +192,15 @@ control listener: it dials the gateway and receives its assignments from it.
   user, operator, and peer credentials are refused on it. The host re-reads
   the file on every connection attempt and treats a missing, malformed, or
   expired token as a reason to retry later, and the gateway ends a stream
-  when the token or the Pod identity token that opened it expires, so the
-  host reconnects with the renewed ones. The host never acts with any other identity and has no
-  Kubernetes API access. Beside the token, the host sends its Pod's projected
-  `ServiceAccount` token (audience `openshell-supervisor`) from
-  `--identity-token-file` (`OPENSHELL_SUPERVISOR_IDENTITY_TOKEN_FILE`) in the
-  `x-openshell-host-identity-token` header, re-read on every connection
-  attempt. The gateway verifies it, and refuses the supervisor token without
-  it under `require_identity_token` or the node topology. With
-  `--node-supervisor` (`OPENSHELL_SUPERVISOR_NODE`), the host serves only its
-  node's sandboxes, and the gateway requires its member ID to be the node its
-  identity token proves. The stream starts
-  with a hello carrying a per-process instance id and a connection epoch; the
-  gateway supersedes an older stream of the same process and refuses a delayed
-  older connection.
+  when the token that opened it expires, so the host reconnects with the
+  renewed one. The host never acts with any other identity and has no
+  Kubernetes API access. With `--identity-token-file`, the host also sends
+  its Pod's projected `ServiceAccount` token, which the gateway verifies and
+  which ends the stream when it expires. `--node-supervisor` requires it: the
+  host serves only its node's sandboxes, as the member named after the node.
+  The stream starts with a hello carrying a per-process
+  instance id and a connection epoch; the gateway supersedes an older stream
+  of the same process and refuses a delayed older connection.
 - **Assignments.** The gateway owns the desired set and sends it as complete
   `AssignmentSnapshot`s with session-scoped revisions. `shared_host::SharedHost::reconcile`
   validates the snapshot as a whole (at most 256 instances, no route twice),
