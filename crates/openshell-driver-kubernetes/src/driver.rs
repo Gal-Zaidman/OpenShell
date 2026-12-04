@@ -2888,6 +2888,9 @@ impl KubernetesComputeDriver {
         let kube_name = self.config.kube_resource_name(workspace, name);
         let mut data = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
             .map_err(KubernetesDriverError::InvalidArgument)?;
+        if let Some(affinity) = self.node_supervisor_affinity().await? {
+            data["spec"]["podTemplate"]["spec"]["affinity"] = affinity;
+        }
         self.create_sandbox_runtime_fence(&target_namespace, &proxy_names)
             .await?;
         // A missing bootstrap Secret keeps both pods inert as defense in
@@ -3914,6 +3917,18 @@ impl KubernetesComputeDriver {
         ))
     }
 
+    /// The workload Pod affinity of a new generation: in the node topology,
+    /// only nodes already running a supervisor Pod; `None` otherwise.
+    async fn node_supervisor_affinity(
+        &self,
+    ) -> Result<Option<serde_json::Value>, KubernetesDriverError> {
+        if self.config.supervisor_topology != Some(SupervisorTopology::Node) {
+            return Ok(None);
+        }
+        let (_, target) = self.shared_supervisor_target().await?;
+        Ok(Some(node_supervisor_pod_affinity(&target)))
+    }
+
     /// Create or validate this sandbox's egress allowance to the shared
     /// supervisor and return the stored coordinates bound into its evidence.
     async fn ensure_sandbox_runtime_shared_control_policy(
@@ -4866,6 +4881,7 @@ impl KubernetesComputeDriver {
 
         let control_connection = KubernetesControlConnection::RuntimeInitiated;
         let placement = self.new_generation_placement();
+        let affinity = self.node_supervisor_affinity().await?;
         let names = SandboxRuntimeNames::for_generation(sandbox_id, generation.as_str());
         self.create_sandbox_runtime_fence(&namespace, &names)
             .await?;
@@ -5049,6 +5065,7 @@ impl KubernetesComputeDriver {
                         &volumes,
                         &init_containers,
                         &image_pull_secrets,
+                        affinity.clone(),
                     );
                     // A claimed warm Pod used a physical pair ID. A subsequent
                     // cold generation uses the logical Sandbox's new fences.
@@ -7186,16 +7203,32 @@ fn runtime_pod_owner(name: &str, uid: &str) -> OwnerReference {
 }
 
 /// Pod template fields replaced when a stopped sandbox starts a new runtime
-/// generation.
+/// generation. A null `affinity` clears the node topology's rule.
 fn restart_pod_template_spec(
     volumes: &[serde_json::Value],
     init_containers: &[serde_json::Value],
     image_pull_secrets: &[String],
+    affinity: Option<serde_json::Value>,
 ) -> serde_json::Value {
     serde_json::json!({
         "volumes": volumes,
         "initContainers": init_containers,
         "imagePullSecrets": image_pull_secret_refs(image_pull_secrets),
+        "affinity": affinity,
+    })
+}
+
+/// Required affinity to the supervisor Pods `target`'s Service selects on the
+/// same node. The driver sets no other workload Pod affinity.
+fn node_supervisor_pod_affinity(target: &SharedSupervisorTarget) -> serde_json::Value {
+    serde_json::json!({
+        "podAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [{
+                "labelSelector": {"matchLabels": target.selector},
+                "namespaces": [target.namespace],
+                "topologyKey": "kubernetes.io/hostname",
+            }],
+        },
     })
 }
 
@@ -15733,6 +15766,7 @@ mod tests {
             &volumes,
             &init_containers,
             &["os-pull-sandbox-1-gen7-0".to_string()],
+            None,
         );
         assert_eq!(spec["volumes"], serde_json::json!(volumes));
         assert_eq!(spec["initContainers"], serde_json::json!(init_containers));
@@ -15740,6 +15774,38 @@ mod tests {
             spec["imagePullSecrets"],
             serde_json::json!([{"name": "os-pull-sandbox-1-gen7-0"}])
         );
+        // The merge patch clears a node topology rule from an earlier generation.
+        assert_eq!(spec.get("affinity"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn node_topology_workloads_require_a_supervisor_pod_on_their_node() {
+        let target = SharedSupervisorTarget {
+            namespace: "openshell".to_string(),
+            authority: "openshell-supervisor.openshell.svc:5500".to_string(),
+            address: "10.0.0.1:5500".parse().unwrap(),
+            selector: BTreeMap::from([(
+                "app.kubernetes.io/component".to_string(),
+                "supervisor".to_string(),
+            )]),
+        };
+        let affinity = node_supervisor_pod_affinity(&target);
+        assert_eq!(
+            affinity,
+            serde_json::json!({
+                "podAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": [{
+                        "labelSelector": {
+                            "matchLabels": {"app.kubernetes.io/component": "supervisor"}
+                        },
+                        "namespaces": ["openshell"],
+                        "topologyKey": "kubernetes.io/hostname",
+                    }],
+                },
+            })
+        );
+        let spec = restart_pod_template_spec(&[], &[], &[], Some(affinity.clone()));
+        assert_eq!(spec["affinity"], affinity);
     }
 
     #[test]

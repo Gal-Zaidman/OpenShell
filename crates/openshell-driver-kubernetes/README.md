@@ -466,9 +466,8 @@ fails closed.
   every instance's credentials; the gateway refuses it on every other RPC and
   refuses every other identity on the assignment stream, and ends a stream
   when the token or the Pod identity token that opened it expires. Sandboxes
-  cannot reach the stream,
-  and the routing preface only selects which generation-pinned TLS identity
-  the supervisor demands.
+  cannot reach the stream, and the routing preface only selects which
+  generation-pinned TLS identity the supervisor demands.
 - **Workload identity.** The gateway owns SPIFFE Broker API identity acquisition and provider-token
   exchange when `openshell.gateway.spiffe_broker` is configured.
   Shared supervisors receive final access tokens through their authenticated
@@ -496,8 +495,12 @@ The driver binds pool members to nodes (`bind_members_to_nodes`): the gateway
 accepts a supervisor only when the Pod its identity token resolves to is
 scheduled on the node it claims as its pool member ID.
 
-- **Placement.** The driver removes the scheduling gate and returns from
-  create or restart before it assigns the instance. The bootstrap task watches
+- **Placement.** Each generation's workload Pod requires Pod affinity, on
+  `kubernetes.io/hostname`, to a Pod the supervisor Service selects in
+  `service_namespace`, so the scheduler only picks nodes running a supervisor;
+  a restart outside this topology clears it. The driver removes the
+  scheduling gate and returns from create or restart before it assigns the
+  instance. The bootstrap task watches
   the workload Pod, waits for the supervisor of the node in its `spec.nodeName`
   to join the pool, and launches there. A Pod that is deleted or replaced, or a
   node supervisor that refuses the instance, rolls the bootstrap back. So does
