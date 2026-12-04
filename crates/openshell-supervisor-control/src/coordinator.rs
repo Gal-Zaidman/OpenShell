@@ -41,6 +41,21 @@ const READINESS_POLL: Duration = Duration::from_secs(1);
 /// gateway replica, whose clock may also differ.
 const RECOVERY_PRUNE_MARGIN: Duration = Duration::from_mins(1);
 
+const PINNED_MEMBER_REFUSAL: &str = "is not attached or has no room for another sandbox";
+
+/// The placement error when the only member an instance is pinned to is not
+/// attached or full. Nothing was placed.
+#[must_use]
+pub fn pinned_member_refusal(member: &str) -> String {
+    format!("the shared supervisor {member:?} {PINNED_MEMBER_REFUSAL}")
+}
+
+/// Whether a placement error is a [`pinned_member_refusal`].
+#[must_use]
+pub fn is_pinned_member_refusal(error: &str) -> bool {
+    error.starts_with("the shared supervisor ") && error.ends_with(PINNED_MEMBER_REFUSAL)
+}
+
 /// Why a launch was not assigned.
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError<E> {

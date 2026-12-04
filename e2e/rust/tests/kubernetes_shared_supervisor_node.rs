@@ -12,9 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
 use std::time::Duration;
 
+use openshell_e2e::harness::cli::{run_cli, wait_for_sandbox_phase};
+use openshell_e2e::harness::sandbox::SandboxGuard;
 use shared_supervisor::{
     ATTACH_TIMEOUT, ATTACHED, HostEndpoint, call_host, counts_past, create, generation, kubectl,
-    kubectl_command, kubectl_json, main_process, owner_of, policy, release_namespace,
+    kubectl_command, kubectl_json, main_process, owner_of, policy, ready_spare, release_namespace,
     supervisor_logs, supervisor_pod_items, wait_for_owner, wait_until_attached,
 };
 
@@ -24,6 +26,7 @@ const READOPT_DEADLINE: Duration = Duration::from_mins(3);
 /// What the gateway answers a supervisor whose member ID is not its node.
 const MEMBER_MISMATCH: &str = "is not the node its identity token proves";
 const FORGED_POD: &str = "openshell-e2e-forged-supervisor";
+const WARM_TEMPLATE: &str = "e2e-node-warm";
 
 /// Running supervisor Pods by name, with the node each runs on.
 async fn supervisor_nodes() -> BTreeMap<String, String> {
@@ -267,4 +270,76 @@ async fn a_supervisor_claiming_another_nodes_member_id_is_refused() {
     );
     // The genuine member of the claimed node stays attached.
     wait_until_attached(std::slice::from_ref(other_pod)).await;
+}
+
+#[tokio::test]
+async fn warm_spares_reserve_on_their_nodes_supervisor() {
+    let nodes = supervisor_nodes().await;
+    wait_until_attached(&nodes.keys().cloned().collect::<Vec<_>>()).await;
+    let (output, code) = run_cli(&[
+        "sandbox",
+        "template",
+        "create",
+        WARM_TEMPLATE,
+        "--image",
+        "nvcr.io/nvidia/base/ubuntu:24.04",
+        "--ready-within",
+        "5s",
+        "--max-burst",
+        "1",
+    ])
+    .await;
+    assert_eq!(code, 0, "{output}");
+    let spare = ready_spare(None).await;
+    let annotations = &spare["metadata"]["annotations"];
+    let record: serde_json::Value =
+        serde_json::from_str(annotations["openshell.ai/warm-runtime"].as_str().unwrap()).unwrap();
+    let session = record["session_id"].as_str().unwrap();
+    let pod = kubectl_json(&[
+        "-n",
+        spare["metadata"]["namespace"].as_str().unwrap(),
+        "get",
+        "pod",
+        spare["metadata"]["name"].as_str().unwrap(),
+        "-o",
+        "json",
+    ])
+    .await;
+    let spare_node = pod["spec"]["nodeName"]
+        .as_str()
+        .expect("a ready spare is scheduled")
+        .to_string();
+    assert_eq!(annotations["openshell.ai/sandbox-runtime-node"], spare_node);
+
+    let mut sandbox = SandboxGuard::create(&["--template", WARM_TEMPLATE])
+        .await
+        .expect("claim warm runtime");
+    wait_for_sandbox_phase(&sandbox.name, "Ready", Duration::from_mins(2))
+        .await
+        .unwrap();
+    let claimed = generation(&sandbox.name).await;
+    assert_eq!(claimed.runtime, session, "create claims the ready spare");
+    assert_eq!(claimed.route, format!("rt-{session}"));
+    assert_eq!(claimed.workload_node.as_ref(), Some(&spare_node));
+    assert_eq!(
+        claimed.member.as_ref(),
+        Some(&spare_node),
+        "the claimed spare records the node topology and its node"
+    );
+    let owner = wait_for_owner(&claimed.route).await;
+    assert_eq!(
+        nodes.get(&owner),
+        Some(&spare_node),
+        "the spare is served by {owner}, not by the supervisor on {spare_node}"
+    );
+    assert!(
+        sandbox
+            .exec(&["sh", "-c", "printf warm-node-ok"])
+            .await
+            .unwrap()
+            .contains("warm-node-ok")
+    );
+    sandbox.cleanup().await;
+    let (output, code) = run_cli(&["sandbox", "template", "delete", WARM_TEMPLATE]).await;
+    assert_eq!(code, 0, "{output}");
 }

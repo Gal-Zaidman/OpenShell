@@ -4333,11 +4333,7 @@ impl KubernetesComputeDriver {
             return;
         };
         // The node's supervisor may start with the workload, as on a new node.
-        while !controller.pool_view().is_some_and(|view| {
-            view.members
-                .iter()
-                .any(|member| member.member_id == node && !member.leaving)
-        }) {
+        while !node_supervisor_attached(&controller, &node) {
             if tokio::time::Instant::now() >= deadline {
                 let secs = bootstrap_grace.as_secs();
                 give_up(format!(
@@ -6538,6 +6534,18 @@ fn placement_for_release(object: &DynamicObject, sandbox_id: &str) -> Supervisor
     supervisor_placement(object).unwrap_or_else(|error| {
         warn!(sandbox_id, %error, "invalid sandbox-runtime supervisor placement; stopping without releasing a sandbox instance");
         SupervisorPlacement::Dedicated
+    })
+}
+
+/// Whether the node's supervisor is a pool member that is not leaving.
+fn node_supervisor_attached(
+    controller: &openshell_supervisor_control::SupervisorHostController,
+    node: &str,
+) -> bool {
+    controller.pool_view().is_some_and(|view| {
+        view.members
+            .iter()
+            .any(|member| member.member_id == node && !member.leaving)
     })
 }
 

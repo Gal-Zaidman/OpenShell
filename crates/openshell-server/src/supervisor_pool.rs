@@ -2273,6 +2273,11 @@ impl SupervisorPool {
         preparation: Option<(&str, &str)>,
     ) -> Result<(), String> {
         let assignment = &request.assignment;
+        if self.refuses_unpinned(request.member.as_deref()) {
+            return Err(
+                "supervisor_topology = \"node\" places only instances pinned to their node's supervisor".into(),
+            );
+        }
         let members = self
             .live_members()
             .await
@@ -2317,9 +2322,7 @@ impl SupervisorPool {
         );
         let no_room = || {
             if let Some(member) = pinned {
-                return format!(
-                    "the shared supervisor {member:?} is not attached or has no room for another sandbox"
-                );
+                return openshell_supervisor_control::coordinator::pinned_member_refusal(member);
             }
             warn!(max_instances, "every supervisor is at its sandbox limit");
             CAPACITY_REACHED.to_string()

@@ -30,6 +30,10 @@ struct State {
     events: Vec<String>,
     preparations: Vec<PreparationRequest>,
     refuse_capacity: bool,
+    /// Refuse as the pinned member does when it is detached or full.
+    refuse_pinned_member: bool,
+    /// Commit the reservation but lose the response.
+    lose_prepare_response: bool,
     /// Lose the response after committing a write to this collection/resource.
     lose_response: Option<String>,
     fail_read: Option<(String, u16)>,
@@ -418,6 +422,12 @@ impl InstancePlacement for Placement {
                         == Some(expected_uid))
         );
         state.events.push("reserve".into());
+        if state.refuse_pinned_member {
+            let refusal = openshell_supervisor_control::coordinator::pinned_member_refusal(
+                request.member.as_deref().unwrap_or_default(),
+            );
+            return Box::pin(async move { Err(refusal) });
+        }
         if !state.refuse_capacity {
             state.published.insert(
                 request.registration.route.clone(),
@@ -444,6 +454,8 @@ impl InstancePlacement for Placement {
         }
         let result = if state.refuse_capacity {
             Err("no supervisor capacity".into())
+        } else if std::mem::take(&mut state.lose_prepare_response) {
+            Err("timed out".into())
         } else {
             Ok(())
         };
@@ -1571,6 +1583,70 @@ async fn discovery_fallback_resumes_claim_that_wins_the_cold_launch_fence() {
     assert_eq!(state.activated.len(), 1);
 }
 
+fn record_spare_node(state: &Arc<Mutex<State>>, resource: &WarmRuntimeResource) {
+    state
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut(&format!("{SANDBOXES}/{}", resource.name))
+        .unwrap()["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_NODE] = json!("node-a");
+}
+
+#[tokio::test]
+async fn gateway_topology_claims_skip_and_retire_a_node_topology_spare() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), 1)).await;
+    record_spare_node(&state, &prepared[0].resource);
+    let sandbox = claiming_sandbox(&request, "logical-foreign-topology");
+    assert!(
+        driver
+            .try_claim_warm_runtime(&sandbox, "openshell")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let state = state.lock().unwrap();
+    assert!(state.claims.is_empty());
+    assert!(state.retired.contains_key(&prepared[0].registration.route));
+}
+
+#[tokio::test]
+async fn resume_retires_a_spare_prepared_in_the_other_topology() {
+    // A node-topology spare resumed by a gateway-topology replica.
+    let state = Arc::new(Mutex::new(State::default()));
+    let driver = fixture(state.clone());
+    let prepared = driver.prepare_warm_runtime(&request()).await.unwrap();
+    record_spare_node(&state, &prepared.resource);
+    assert!(matches!(
+        driver.resume_warm_runtime(&prepared.resource).await,
+        Err(KubernetesDriverError::StalePreparation)
+    ));
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .retired
+            .contains_key(&prepared.registration.route)
+    );
+
+    // A gateway-topology spare resumed by a node-topology replica.
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
+    let prepared = driver.prepare_warm_runtime(&request()).await.unwrap();
+    driver.config.supervisor_topology = Some(SupervisorTopology::Node);
+    assert!(matches!(
+        driver.resume_warm_runtime(&prepared.resource).await,
+        Err(KubernetesDriverError::StalePreparation)
+    ));
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .retired
+            .contains_key(&prepared.registration.route)
+    );
+}
+
 #[tokio::test]
 async fn disabled_pools_arbitrate_even_after_a_pass_finds_no_journal() {
     let state = Arc::new(Mutex::new(State::default()));
@@ -2520,6 +2596,142 @@ async fn creates_a_unique_gated_runtime_and_reserves_before_releasing() {
         .position(|event| event.starts_with(&format!("PATCH {PODS}/")))
         .unwrap();
     assert!(secret < reserve && reserve < release);
+}
+
+#[tokio::test]
+async fn node_topology_reserves_on_the_scheduled_nodes_supervisor_once_it_attaches() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
+    driver.config.supervisor_topology = Some(SupervisorTopology::Node);
+    let error = driver.prepare_warm_runtime(&request()).await.unwrap_err();
+    assert!(error.to_string().contains("not scheduled yet"), "{error}");
+    assert!(!has_gate(&pod(&state.lock().unwrap())));
+    let inventory = driver.warm_runtime_inventory("team-a").await.unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        let (_, pod) = state
+            .objects
+            .iter_mut()
+            .find(|(path, _)| path.starts_with(PODS))
+            .unwrap();
+        pod["spec"]["nodeName"] = json!("node-a");
+    }
+    let error = driver.resume_warm_runtime(&inventory[0]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no supervisor attached on node node-a"),
+        "{error}"
+    );
+    {
+        let state = state.lock().unwrap();
+        assert!(state.preparations.is_empty());
+        assert!(!state.objects.keys().any(|path| path.starts_with(SECRETS)));
+    }
+    driver
+        .shared_supervisor
+        .as_ref()
+        .unwrap()
+        .supervision()
+        .controller()
+        .update_pool(
+            openshell_supervisor_control::PoolView {
+                members: vec![openshell_supervisor_control::MemberView {
+                    member_id: "node-a".into(),
+                    process_id: "node-a-process".into(),
+                    runtime_address: "10.0.0.1:5500".into(),
+                    leaving: false,
+                }],
+                ..Default::default()
+            },
+            tokio::time::Instant::now(),
+        );
+    let prepared = driver.resume_warm_runtime(&inventory[0]).await.unwrap();
+    assert!(prepared.resource.released);
+    let state = state.lock().unwrap();
+    assert_eq!(state.preparations.len(), 1);
+    assert_eq!(state.preparations[0].member.as_deref(), Some("node-a"));
+    let object = &state.objects[&format!("{SANDBOXES}/{}", prepared.resource.name)];
+    assert_eq!(
+        object["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_NODE],
+        "node-a"
+    );
+}
+
+/// A node-topology spare scheduled on node-a, whose supervisor is attached.
+async fn scheduled_node_spare(
+    state: &Arc<Mutex<State>>,
+) -> (KubernetesComputeDriver, WarmRuntimeResource) {
+    let mut driver = fixture(state.clone());
+    driver.config.supervisor_topology = Some(SupervisorTopology::Node);
+    assert!(driver.prepare_warm_runtime(&request()).await.is_err());
+    let inventory = driver.warm_runtime_inventory("team-a").await.unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        let (_, pod) = state
+            .objects
+            .iter_mut()
+            .find(|(path, _)| path.starts_with(PODS))
+            .unwrap();
+        pod["spec"]["nodeName"] = json!("node-a");
+    }
+    driver
+        .shared_supervisor
+        .as_ref()
+        .unwrap()
+        .supervision()
+        .controller()
+        .update_pool(
+            openshell_supervisor_control::PoolView {
+                members: vec![openshell_supervisor_control::MemberView {
+                    member_id: "node-a".into(),
+                    process_id: "node-a-process".into(),
+                    runtime_address: "10.0.0.1:5500".into(),
+                    leaving: false,
+                }],
+                ..Default::default()
+            },
+            tokio::time::Instant::now(),
+        );
+    let resource = inventory.into_iter().next().unwrap();
+    (driver, resource)
+}
+
+#[tokio::test]
+async fn node_supervisor_refusal_retires_the_scheduled_spare() {
+    let state = Arc::new(Mutex::new(State {
+        refuse_pinned_member: true,
+        ..Default::default()
+    }));
+    let (driver, resource) = scheduled_node_spare(&state).await;
+    let error = driver.resume_warm_runtime(&resource).await.unwrap_err();
+    assert!(error.to_string().contains("has no room"), "{error}");
+    let state = state.lock().unwrap();
+    assert!(
+        state
+            .retired
+            .contains_key(&format!("rt-{}", resource.session_id))
+    );
+    assert!(
+        state
+            .objects
+            .get(&format!("{SANDBOXES}/{}", resource.name))
+            .is_none_or(|object| object["metadata"]["annotations"][RETIRING] == "true")
+    );
+}
+
+#[tokio::test]
+async fn node_spare_whose_reservation_response_was_lost_resumes() {
+    let state = Arc::new(Mutex::new(State {
+        lose_prepare_response: true,
+        ..Default::default()
+    }));
+    let (driver, resource) = scheduled_node_spare(&state).await;
+    assert!(driver.resume_warm_runtime(&resource).await.is_err());
+    assert!(state.lock().unwrap().retired.is_empty());
+    let prepared = driver.resume_warm_runtime(&resource).await.unwrap();
+    assert!(prepared.resource.released);
+    assert_eq!(state.lock().unwrap().preparations.len(), 1);
 }
 
 #[tokio::test]

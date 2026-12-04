@@ -352,6 +352,7 @@ impl KubernetesComputeDriver {
                 .get("kubernetes.supervisor_pod_uid")
                 .map(String::as_str)
                 != annotation(object, ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID)
+            || !self.warm_spare_fits_topology(object)
         {
             return Err(KubernetesDriverError::StalePreparation);
         }
@@ -361,7 +362,7 @@ impl KubernetesComputeDriver {
             .get(&resource.name)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
-        validate_pod(&pod, object, record)?;
+        validate_pod(&pod, object, record, self.warm_schedules_first())?;
         let (_, control) = self
             .claim_policies(record, &resource.namespace, descriptor)
             .await?;
@@ -966,7 +967,7 @@ impl KubernetesComputeDriver {
             .annotations
             .get_or_insert_default()
             .remove(LABEL_SANDBOX_ID);
-        validate_pod(&pod, &unclaimed, &record)?;
+        validate_pod(&pod, &unclaimed, &record, self.warm_schedules_first())?;
         self.admit_stored_resources(object)
             .await
             .map_err(admission_error)?;
