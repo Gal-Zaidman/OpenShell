@@ -305,6 +305,10 @@ struct AssignmentPayload {
     /// The pinned member, as [`PlacementRequest::member`] describes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     member_id: Option<String>,
+    /// The node the instance's workload runs on. Node-topology records
+    /// written without it are on their pinned member, which is the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1753,7 +1757,7 @@ impl SupervisorPool {
         assignment: &SandboxInstanceAssignment,
         phase: RecordPhase,
     ) -> Result<Recording, String> {
-        self.record_assignment_scoped(assignment, phase, None, None)
+        self.record_assignment_scoped(assignment, phase, None, None, None)
             .await
     }
 
@@ -1762,6 +1766,7 @@ impl SupervisorPool {
         assignment: &SandboxInstanceAssignment,
         phase: RecordPhase,
         member: Option<&str>,
+        node: Option<&str>,
         preparation: Option<(&str, u64, &str)>,
     ) -> Result<Recording, String> {
         let read = |error: PersistenceError| format!("read supervisor pool instance: {error}");
@@ -1854,6 +1859,7 @@ impl SupervisorPool {
             pool_id: preparation.map(|(_, _, pool_id)| pool_id.to_string()),
             claim_operation_id: None,
             member_id: member.map(str::to_string),
+            node: node.map(str::to_string),
         };
         let id = assignment_object_id(&payload.route, &payload.writer);
         let encode = |payload: &AssignmentPayload| {
@@ -2296,6 +2302,7 @@ impl SupervisorPool {
                 assignment,
                 RecordPhase::Admitting,
                 pinned,
+                request.node.as_deref(),
                 preparation.map(|(workspace, pool)| (workspace, request.auth_epoch, pool)),
             )
             .await?;
@@ -3244,7 +3251,11 @@ impl SupervisorPool {
                         openshell_supervisor_control::DesiredInstance {
                             sandbox_id: record.payload.sandbox_id.clone(),
                             generation: record.payload.generation.clone(),
-                            node: record.payload.member_id.clone(),
+                            node: record
+                                .payload
+                                .node
+                                .clone()
+                                .or_else(|| record.payload.member_id.clone()),
                         },
                     )
                 })
@@ -3614,6 +3625,7 @@ impl InstancePlacement for PoolPlacement {
         &self,
         assignment: SandboxInstanceAssignment,
         member: Option<String>,
+        node: Option<String>,
     ) -> PlacementFuture {
         let pool = self.0.clone();
         Box::pin(detached(async move {
@@ -3621,6 +3633,7 @@ impl InstancePlacement for PoolPlacement {
                 &assignment,
                 RecordPhase::Published,
                 member.as_deref(),
+                node.as_deref(),
                 None,
             )
             .await
@@ -3881,6 +3894,7 @@ mod tests {
                 pool_id: None,
                 claim_operation_id: None,
                 member_id: None,
+                node: None,
             };
             self.store
                 .put_if(
@@ -4008,6 +4022,7 @@ mod tests {
             assignment: assignment(route, sandbox_id, generation),
             auth_epoch: 1,
             member: None,
+            node: None,
         }
     }
 

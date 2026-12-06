@@ -32,6 +32,7 @@ fn bootstrap() -> PreparedRuntimeBootstrap {
         secret_name: "warm-bootstrap-1".into(),
         session_id: SandboxSessionId::new(),
         member: None,
+        node: None,
     }
 }
 
@@ -158,7 +159,12 @@ impl InstancePlacement for Placement {
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
         panic!("recovery")
     }
-    fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {
+    fn record_recovered(
+        &self,
+        _: SandboxInstanceAssignment,
+        _: Option<String>,
+        _: Option<String>,
+    ) -> PlacementFuture {
         panic!("recovery")
     }
 }

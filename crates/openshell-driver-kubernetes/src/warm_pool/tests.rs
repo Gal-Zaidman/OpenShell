@@ -511,7 +511,12 @@ impl InstancePlacement for Placement {
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
         panic!("unexpected recovery")
     }
-    fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {
+    fn record_recovered(
+        &self,
+        _: SandboxInstanceAssignment,
+        _: Option<String>,
+        _: Option<String>,
+    ) -> PlacementFuture {
         panic!("unexpected recovery")
     }
 }
@@ -932,7 +937,12 @@ impl InstancePlacement for ApiTestPlacement {
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
         panic!("unexpected recovery")
     }
-    fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {
+    fn record_recovered(
+        &self,
+        _: SandboxInstanceAssignment,
+        _: Option<String>,
+        _: Option<String>,
+    ) -> PlacementFuture {
         panic!("unexpected recovery")
     }
 }
@@ -2591,6 +2601,7 @@ async fn node_topology_reserves_on_the_scheduled_nodes_supervisor_once_it_attach
     let state = state.lock().unwrap();
     assert_eq!(state.preparations.len(), 1);
     assert_eq!(state.preparations[0].member.as_deref(), Some("node-a"));
+    assert_eq!(state.preparations[0].node.as_deref(), Some("node-a"));
     let object = &state.objects[&format!("{SANDBOXES}/{}", prepared.resource.name)];
     assert_eq!(
         object["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_NODE],

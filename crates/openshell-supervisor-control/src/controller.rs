@@ -190,8 +190,8 @@ impl InstanceOwner {
 pub struct DesiredInstance {
     pub sandbox_id: String,
     pub generation: String,
-    /// The node the instance is pinned to; an enforcer that declared shards
-    /// is sent it only when the node is in one.
+    /// The node the instance's workload runs on; an enforcer that declared
+    /// shards is sent it only when the node is in one.
     pub node: Option<String>,
 }
 
@@ -673,8 +673,8 @@ impl SupervisorHostController {
     /// Assign one instance, served at once and kept over views listed
     /// before it; its durable record makes it desired on every gateway
     /// replica. Refused beyond the pool's capacity, so the caller fails its
-    /// create before anything runs. `node` is the node the launch is pinned
-    /// to, if any.
+    /// create before anything runs. `node` is the node the instance's
+    /// workload runs on, if known.
     pub fn assign(
         &self,
         assignment: SandboxInstanceAssignment,

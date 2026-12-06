@@ -1569,6 +1569,13 @@ records its node. Until the workload Pod is scheduled, the runtime logs
 supervisors in either topology reconnect about every 8 minutes, when their
 Pod identity token rotates; a repeated `gateway accepted the supervisor host` is expected.
 
+With `externalEnforcer.enabled` and `supervisor_topology = "gateway"`, the
+driver also launches only once the workload Pod is scheduled, and records the
+node in the Sandbox's `openshell.ai/sandbox-runtime-node` annotation; enforcer
+shards select sandboxes by it. Sandboxes dial the supervisor Service's
+ClusterIP, so the sandbox network must route to it and to every supervisor
+Pod's runtime port.
+
 With `externalEnforcer.network.supervisor.networkAttachment` set, each node
 supervisor joins that Multus network as `net1` (annotation
 `k8s.v1.cni.cncf.io/networks`), requests

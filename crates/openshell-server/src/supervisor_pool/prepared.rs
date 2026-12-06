@@ -1002,6 +1002,7 @@ impl SupervisorPool {
                     &assignment,
                     RecordPhase::Published,
                     None,
+                    None,
                     Some((
                         &request.workspace,
                         request.auth_epoch.get(),
@@ -1016,6 +1017,7 @@ impl SupervisorPool {
                 assignment,
                 auth_epoch: request.auth_epoch.get(),
                 member: request.member,
+                node: request.node,
             },
             Some((&request.workspace, &request.pool_id)),
         )
@@ -1081,6 +1083,7 @@ impl SupervisorPool {
                     pool_id: Some(retirement.pool_id.clone()),
                     claim_operation_id: None,
                     member_id: None,
+                    node: None,
                 };
                 match self
                     .store

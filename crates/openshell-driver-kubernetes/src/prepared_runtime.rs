@@ -52,6 +52,8 @@ pub struct PreparedRuntimeBootstrap {
     pub session_id: SandboxSessionId,
     /// Pool member the runtime is pinned to, as in `PreparationRequest`.
     pub member: Option<String>,
+    /// The runtime's scheduled node, as in `PreparationRequest`.
+    pub node: Option<String>,
 }
 
 impl PreparedRuntimeBootstrap {
@@ -177,6 +179,7 @@ impl PreparedRuntimeBootstrap {
             auth_epoch: config.auth_epoch,
             registration,
             member: self.member.clone(),
+            node: self.node.clone(),
         })
     }
 

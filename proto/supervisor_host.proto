@@ -256,8 +256,8 @@ message HostStatus {
 }
 
 // The node shards an enforcer replica holds. A node's shard is the FNV-1a
-// 32-bit hash of its name's UTF-8 bytes, modulo count; the gateway takes an
-// instance's node from the pool member its launch is pinned to.
+// 32-bit hash of its name's UTF-8 bytes, modulo count. An instance's node is
+// the node its workload runs on.
 message EnforcedShards {
   // The number of shards nodes hash into; 0 matches no node.
   uint32 count = 1;
