@@ -1692,6 +1692,7 @@ fn enforcer_snapshot(
             .map(|instance| SandboxInstanceAssignment {
                 sandbox_id: instance.sandbox_id.clone(),
                 generation: instance.generation.clone(),
+                prepared: instance.sandbox_id.is_empty(),
                 ..SandboxInstanceAssignment::default()
             })
             .collect(),
@@ -2217,6 +2218,48 @@ mod tests {
             .iter()
             .map(|instance| instance.sandbox_id.as_str())
             .collect()
+    }
+
+    #[test]
+    fn enforcers_get_spares_in_their_shards_as_prepared() {
+        let controller = SupervisorHostController::new();
+        let (enforcer, _) = controller
+            .begin_session(
+                enforcer_identity(),
+                &enforcer_hello("enforcer-0", "boot-1", 1),
+            )
+            .unwrap();
+        // With 4 shards, node-a is in shard 3 and node-b in 2.
+        let mut view = loaded_view(
+            vec![member_view("m1", "p1")],
+            [
+                ("rt-a", owner("m1", "p1", 1)),
+                ("rt-b", owner("m1", "p1", 1)),
+                ("spare", owner("m1", "p1", 1)),
+            ],
+        );
+        for (route, node) in [("rt-a", "node-a"), ("rt-b", "node-b"), ("spare", "node-a")] {
+            view.desired.get_mut(route).unwrap().node = Some(node.to_string());
+        }
+        view.desired.get_mut("spare").unwrap().sandbox_id = String::new();
+        controller.update_pool(view, tokio::time::Instant::now());
+        assert_eq!(
+            controller.record_status(enforcer, declared(0, 4, &[3])),
+            Ok(true)
+        );
+        let snapshot = controller.snapshot(enforcer).unwrap();
+        let sent = snapshot
+            .instances
+            .iter()
+            .map(|instance| {
+                (
+                    instance.generation.as_str(),
+                    instance.sandbox_id.as_str(),
+                    instance.prepared,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sent, [("gen", "sandbox-rt-a", false), ("gen", "", true)]);
     }
 
     #[test]

@@ -158,9 +158,12 @@ impl KubernetesComputeDriver {
             .ok_or_else(|| invalid("warm pool gateway coordination is missing"))
     }
 
-    /// Whether a spare's Pod is scheduled before its capacity reservation.
+    /// Whether a spare's Pod is scheduled before its capacity reservation: a
+    /// node supervisor serves only its own node, and enforcer shards select
+    /// native-network instances by node.
     fn warm_schedules_first(&self) -> bool {
         self.config.supervisor_topology == Some(SupervisorTopology::Node)
+            || self.config.external_enforcer().is_some()
     }
 
     /// Render the same canonical shape for preparation, claims and compatibility.
@@ -186,9 +189,12 @@ impl KubernetesComputeDriver {
                 workspace_default_storage_size: &self.config.workspace_default_storage_size,
                 workspace_storage_class: &self.config.workspace_storage_class,
                 default_runtime_class_name: &self.config.default_runtime_class_name,
-                sandbox_network: None,
-                native_network: false,
-                nameservers: &[],
+                sandbox_network: self
+                    .config
+                    .external_enforcer()
+                    .map(|enforcer| &enforcer.network.sandbox.network),
+                native_network: self.config.external_enforcer().is_some(),
+                nameservers: self.config.sandbox_nameservers(),
                 sandbox_uid: uid,
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -280,7 +286,7 @@ impl KubernetesComputeDriver {
             (LABEL_SANDBOX_WORKSPACE.into(), request.workspace.clone()),
             (POOL_LABEL.into(), request.pool_id.clone()),
         ]));
-        candidate.metadata.annotations = Some(BTreeMap::from([
+        let mut annotations = BTreeMap::from([
             (RECORD.into(), record.encoded()?),
             (
                 crate::resource_admission::IDENTITIES.into(),
@@ -296,7 +302,17 @@ impl KubernetesComputeDriver {
                     .is_some_and(|config| !config.fields.is_empty())
                     .to_string(),
             ),
-        ]));
+        ]);
+        // Enforcers map a workload Pod to its generation through these before
+        // the spare is claimed.
+        if self.config.external_enforcer().is_some() {
+            annotations.insert(ANNOTATION_NATIVE_NETWORK.into(), "true".into());
+            annotations.insert(
+                ANNOTATION_SANDBOX_RUNTIME_GENERATION.into(),
+                record.physical_id(),
+            );
+        }
+        candidate.metadata.annotations = Some(annotations);
         candidate.data = data;
         // Create the Pod only after recording the identity. It is independently
         // blocked by the scheduling gate and its missing bootstrap Secret.
@@ -617,7 +633,13 @@ impl KubernetesComputeDriver {
             .wait_for_bootstrap_workload_pod(&pods, &resource.name, &resource.uid)
             .await?;
         let schedules_first = self.warm_schedules_first();
-        validate_pod(&pod, &object, &record, schedules_first)?;
+        validate_pod(
+            &pod,
+            &object,
+            &record,
+            schedules_first,
+            self.config.sandbox_nameservers(),
+        )?;
         let pod_uid = pod
             .metadata
             .uid
@@ -629,9 +651,10 @@ impl KubernetesComputeDriver {
             object =
                 patch_annotations(&api.api, &object, serde_json::json!({POD_UID: pod_uid})).await?;
         }
-        // A node supervisor serves only its own node, so the scheduler picks the
-        // node before capacity is reserved. The missing bootstrap Secret keeps the
-        // ungated Pod from starting; a later pass resumes once it is bound.
+        // The scheduler picks the node before capacity is reserved. The missing
+        // bootstrap Secret keeps the ungated Pod from starting; a later pass
+        // resumes once it is bound.
+        let node_topology = self.config.supervisor_topology == Some(SupervisorTopology::Node);
         let node = if schedules_first {
             release_gate(&pods, &pod).await?;
             let node = pod
@@ -641,7 +664,9 @@ impl KubernetesComputeDriver {
                 .ok_or_else(|| {
                     KubernetesDriverError::Precondition("warm Pod is not scheduled yet".into())
                 })?;
-            if !node_supervisor_attached(self.warm_supervision()?.controller(), &node) {
+            if node_topology
+                && !node_supervisor_attached(self.warm_supervision()?.controller(), &node)
+            {
                 return Err(KubernetesDriverError::Precondition(format!(
                     "no supervisor attached on node {node} yet"
                 )));
@@ -672,6 +697,22 @@ impl KubernetesComputeDriver {
             .map_err(KubernetesDriverError::from_kube)?;
         let fence_coordinates = VerifiedControlPolicy::from_policy(&fence)?;
         let control_policy = &target.control_policy;
+        // On a supervisor network the runtime dials its own node's supervisor.
+        let supervisor_address = match (
+            &node,
+            self.config
+                .external_enforcer()
+                .and_then(|enforcer| enforcer.network.supervisor.as_ref()),
+        ) {
+            (Some(node), Some(network)) if node_topology => {
+                let (_, shared) = self.shared_supervisor_target().await?;
+                let address = self
+                    .node_supervisor_network_address(&shared, network, node)
+                    .await?;
+                std::net::SocketAddr::new(address, target.address.port())
+            }
+            _ => target.address,
+        };
         let route = record.route();
         let bootstrap = PreparedRuntimeBootstrap {
             workspace: record.workspace.clone(),
@@ -681,7 +722,7 @@ impl KubernetesComputeDriver {
             pod_uid: pod_uid.into(),
             secret_name: names.sandbox_secret.clone(),
             session_id: record.session_id,
-            member: node.clone(),
+            member: node.clone().filter(|_| node_topology),
             node,
         };
         let verification_keys = gateway_verification_keys(&record.trust.verification_keys)?;
@@ -715,7 +756,7 @@ impl KubernetesComputeDriver {
                         egress_policy_resource_version: fence_coordinates.resource_version.clone(),
                         control_path: KubernetesControlPath::RuntimeInitiatedShared {
                             control_authority: target.authority.clone(),
-                            supervisor_address: target.address,
+                            supervisor_address,
                             supervisor_namespace: target.namespace.clone(),
                             route: route.clone(),
                             control_policy_uid: control_policy.uid.clone(),
@@ -731,7 +772,7 @@ impl KubernetesComputeDriver {
                         host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
                         workload_identity: workload_identity.clone(),
                         child_env: record.child_env.clone().into_iter().collect(),
-                        native_network: false,
+                        native_network: self.config.external_enforcer().is_some(),
                     }
                     .provision_prepared()
                 },
@@ -799,7 +840,13 @@ impl KubernetesComputeDriver {
             .get(&resource.name)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
-        validate_pod(&current_pod, &current, &record, schedules_first)?;
+        validate_pod(
+            &current_pod,
+            &current,
+            &record,
+            schedules_first,
+            self.config.sandbox_nameservers(),
+        )?;
         if current_pod.metadata.uid != pod.metadata.uid {
             return Err(invalid("warm Pod changed during preparation"));
         }
@@ -937,6 +984,7 @@ fn validate_pod(
     object: &DynamicObject,
     record: &Record,
     schedules_first: bool,
+    nameservers: &[std::net::IpAddr],
 ) -> Result<(), KubernetesDriverError> {
     ensure_unclaimed(object)?;
     if pod.metadata.deletion_timestamp.is_some() {
@@ -995,7 +1043,7 @@ fn validate_pod(
         record.uid,
         record.gid,
         &record.names().sandbox_secret,
-        &[],
+        nameservers,
     )
 }
 

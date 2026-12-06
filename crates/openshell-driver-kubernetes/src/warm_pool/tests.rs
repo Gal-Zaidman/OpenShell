@@ -2733,6 +2733,73 @@ async fn only_openshell_gate_is_removed() {
 }
 
 #[tokio::test]
+async fn native_network_spares_schedule_first_and_reserve_with_their_node() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
+    driver.config.external_enforcer = Some(crate::ExternalEnforcerConfig {
+        namespace: "openshell-enforcer".into(),
+        token_secret_name: "enforcer-token".into(),
+        service_account_name: "enforcer".into(),
+        network: crate::ExternalEnforcerNetwork {
+            sandbox: crate::SandboxNetwork {
+                network: crate::PodNetwork {
+                    network_attachment: "net".into(),
+                    resource: None,
+                },
+                nameservers: vec![std::net::IpAddr::from([192, 168, 100, 1])],
+            },
+            supervisor: None,
+        },
+    });
+
+    let request = request();
+    let error = driver.prepare_warm_runtime(&request).await.unwrap_err();
+    assert!(error.to_string().contains("not scheduled yet"), "{error}");
+    {
+        let state = state.lock().unwrap();
+        assert!(state.preparations.is_empty());
+        let (_, object) = state
+            .objects
+            .iter()
+            .find(|(path, _)| path.starts_with(SANDBOXES))
+            .unwrap();
+        let annotations = &object["metadata"]["annotations"];
+        assert_eq!(annotations[ANNOTATION_NATIVE_NETWORK], "true");
+        assert_eq!(
+            annotations[ANNOTATION_SANDBOX_RUNTIME_GENERATION],
+            request.session_id.to_string()
+        );
+        let pod_spec = &object["spec"]["podTemplate"]["spec"];
+        assert_eq!(pod_spec["dnsPolicy"], "None");
+        assert_eq!(
+            pod_spec["dnsConfig"]["nameservers"],
+            json!(["192.168.100.1"])
+        );
+    }
+    let inventory = driver.warm_runtime_inventory("team-a").await.unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        let (_, pod) = state
+            .objects
+            .iter_mut()
+            .find(|(path, _)| path.starts_with(PODS))
+            .unwrap();
+        pod["spec"]["nodeName"] = json!("node-a");
+    }
+    let prepared = driver.resume_warm_runtime(&inventory[0]).await.unwrap();
+    assert!(prepared.resource.released);
+    let state = state.lock().unwrap();
+    assert_eq!(state.preparations.len(), 1);
+    assert_eq!(state.preparations[0].member, None);
+    assert_eq!(state.preparations[0].node.as_deref(), Some("node-a"));
+    let object = &state.objects[&format!("{SANDBOXES}/{}", prepared.resource.name)];
+    assert_eq!(
+        object["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_NODE],
+        "node-a"
+    );
+}
+
+#[tokio::test]
 async fn invalid_inventory_and_forbidden_reads_are_not_empty_inventory() {
     let state = Arc::new(Mutex::new(State::default()));
     let driver = fixture(state.clone());

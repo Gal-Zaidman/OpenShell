@@ -159,7 +159,9 @@ message AssignmentSnapshot {
   // stopping them, and stop only the routes listed in `stop_routes`. False
   // for an enforcer, which clears the enforcement of omitted instances. An
   // enforcer that declared `enforced_shards` receives only the instances
-  // pinned to nodes of those shards; an unpinned instance is in none.
+  // pinned to nodes of those shards; an unpinned instance is in none. An
+  // enforcer also receives prepared instances, with `prepared` set and
+  // `sandbox_id` empty.
   bool pool = 3;
   // Pool hosts only: routes whose sandbox is stopping or deleted; the host
   // stops their workloads if it still hosts them.

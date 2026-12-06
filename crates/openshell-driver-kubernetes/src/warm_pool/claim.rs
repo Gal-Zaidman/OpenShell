@@ -361,7 +361,13 @@ impl KubernetesComputeDriver {
             .get(&resource.name)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
-        validate_pod(&pod, object, record, self.warm_schedules_first())?;
+        validate_pod(
+            &pod,
+            object,
+            record,
+            self.warm_schedules_first(),
+            self.config.sandbox_nameservers(),
+        )?;
         let (_, control) = self
             .claim_policies(record, &resource.namespace, descriptor)
             .await?;
@@ -967,7 +973,13 @@ impl KubernetesComputeDriver {
             .annotations
             .get_or_insert_default()
             .remove(LABEL_SANDBOX_ID);
-        validate_pod(&pod, &unclaimed, &record, self.warm_schedules_first())?;
+        validate_pod(
+            &pod,
+            &unclaimed,
+            &record,
+            self.warm_schedules_first(),
+            self.config.sandbox_nameservers(),
+        )?;
         self.admit_stored_resources(object)
             .await
             .map_err(admission_error)?;

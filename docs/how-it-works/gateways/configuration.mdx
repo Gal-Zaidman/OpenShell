@@ -358,6 +358,11 @@ rotation, new processes receive the rotated credentials once the enforcer
 accepts them, even while it rejects a policy update. When the enforcer rejects an update of a running sandbox, the
 `DesiredConfigurationReady` condition reports `EnforcerRejected`.
 
+The enforcer also receives [warm capacity](#experimental-warm-capacity) spares, marked prepared and
+without a sandbox ID. It clears a spare's interface policy as it does on
+teardown, leaving the spare's supervisor reachable, and programs the sandbox
+policy once a claim gives the instance a sandbox ID.
+
 The enforcer runs the policy's middleware, not the supervisor. Register only
 middleware the enforcer serves under `[[openshell.supervisor.middleware]]`.
 The gateway rejects policies that use built-in `openshell/` middleware in this
@@ -2061,9 +2066,9 @@ until claimed. The response supplies the assigned identity and credentials, so
 claims do not wait for Kubernetes Secret projection. The runtime makes no bootstrap
 request to the gateway. Shared supervisors receive claims through their existing
 assignment stream. Drain warm pools before changing supervisor topology.
-With `supervisor_topology = "node"`, a spare is scheduled first and then
-parks on the supervisor of its node; it waits until that supervisor joins the
-pool.
+In the node topology or [native-network mode](#native-network-mode), a spare is
+scheduled first and reserves its supervisor once bound to a node; in the node
+topology it waits until that node's supervisor joins the pool.
 
 A claim keeps the existing Pod and supervisor connection. Policy, credentials,
 and the main process are assigned at claim time. A stopped sandbox starts with
