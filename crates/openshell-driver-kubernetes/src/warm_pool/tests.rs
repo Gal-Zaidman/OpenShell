@@ -2653,6 +2653,7 @@ async fn node_topology_reserves_on_the_scheduled_nodes_supervisor_once_it_attach
                     process_id: "node-a-process".into(),
                     runtime_address: "10.0.0.1:5500".into(),
                     leaving: false,
+                    node: Some("node-a".into()),
                 }],
                 ..Default::default()
             },
@@ -2700,6 +2701,7 @@ async fn scheduled_node_spare(
                     process_id: "node-a-process".into(),
                     runtime_address: "10.0.0.1:5500".into(),
                     leaving: false,
+                    node: Some("node-a".into()),
                 }],
                 ..Default::default()
             },

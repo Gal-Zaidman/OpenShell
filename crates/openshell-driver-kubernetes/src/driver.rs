@@ -4282,7 +4282,7 @@ impl KubernetesComputeDriver {
             tokio::spawn(Box::pin(self.clone().launch_on_scheduled_node(generation)));
             return Ok(());
         }
-        Box::pin(self.launch_sandbox_runtime_generation(generation, None)).await
+        Box::pin(self.launch_sandbox_runtime_generation(generation, None, None)).await
     }
 
     /// Finish a node-topology launch once the scheduler binds the workload
@@ -4400,7 +4400,12 @@ impl KubernetesComputeDriver {
                 }
             }
         }
-        let launch = Box::pin(self.launch_sandbox_runtime_generation(generation, Some(node))).await;
+        let launch = Box::pin(self.launch_sandbox_runtime_generation(
+            generation,
+            Some(node),
+            Some(deadline),
+        ))
+        .await;
         if let Err(error) = launch {
             warn!(sandbox = cr_name, %error, "sandbox-runtime launch on the scheduled node failed; rolling back");
             self.remove_shared_instance(&placement);
@@ -4423,11 +4428,13 @@ impl KubernetesComputeDriver {
 
     /// Install the parts of a generation that depend on its node: the
     /// supervisor launch and the workload's release. `node_member` is the
-    /// scheduled node in the node topology.
+    /// scheduled node in the node topology, whose refusal is retried until
+    /// `place_until`.
     async fn launch_sandbox_runtime_generation(
         &self,
         generation: PreparedGeneration,
         node_member: Option<String>,
+        place_until: Option<tokio::time::Instant>,
     ) -> Result<(), KubernetesDriverError> {
         let PreparedGeneration {
             namespace,
@@ -4541,6 +4548,7 @@ impl KubernetesComputeDriver {
                     .launch(
                         &registration,
                         node_member.as_deref(),
+                        place_until,
                         |launch_material| async {
                             secrets
                                 .create(
@@ -6560,15 +6568,16 @@ fn placement_for_release(object: &DynamicObject, sandbox_id: &str) -> Supervisor
     })
 }
 
-/// Whether the node's supervisor is a pool member that is not leaving.
+/// Whether the node's supervisor is a pool member, proven to run on that
+/// node, that is not leaving.
 fn node_supervisor_attached(
     controller: &openshell_supervisor_control::SupervisorHostController,
     node: &str,
 ) -> bool {
     controller.pool_view().is_some_and(|view| {
-        view.members
-            .iter()
-            .any(|member| member.member_id == node && !member.leaving)
+        view.members.iter().any(|member| {
+            member.member_id == node && member.node.as_deref() == Some(node) && !member.leaving
+        })
     })
 }
 
@@ -10621,6 +10630,7 @@ mod tests {
                 process_id: format!("{node}-process"),
                 runtime_address: "10.0.0.1:5500".to_string(),
                 leaving: false,
+                node: Some((*node).to_string()),
             })
             .collect();
         shared.supervision().controller().update_pool(
@@ -10634,13 +10644,32 @@ mod tests {
 
     use openshell_supervisor_control as control;
 
-    /// Durable pool records that accept every launch.
-    #[derive(Debug)]
-    struct AcceptingPlacement;
+    /// Durable pool records that accept every launch after refusing the
+    /// first `refusals` as their pinned member's.
+    #[derive(Debug, Default)]
+    struct AcceptingPlacement {
+        refusals: std::sync::atomic::AtomicUsize,
+        attempts: std::sync::atomic::AtomicUsize,
+    }
 
     impl control::InstancePlacement for AcceptingPlacement {
-        fn place_launch(&self, _request: control::PlacementRequest) -> control::PlacementFuture {
-            Box::pin(async { Ok(()) })
+        fn place_launch(&self, request: control::PlacementRequest) -> control::PlacementFuture {
+            use std::sync::atomic::Ordering;
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let refused = self
+                .refusals
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            Box::pin(async move {
+                if refused {
+                    return Err(control::coordinator::pinned_member_refusal(
+                        request.member.as_deref().unwrap_or_default(),
+                    ));
+                }
+                Ok(())
+            })
         }
 
         fn recorded(&self) -> control::PlacementFuture<BTreeMap<String, i64>> {
@@ -10927,7 +10956,7 @@ mod tests {
         shared
             .supervision()
             .controller()
-            .install_placement(Arc::new(AcceptingPlacement));
+            .install_placement(Arc::new(AcceptingPlacement::default()));
         driver.shared_supervisor = Some(shared.clone());
         launch_scheduled(&driver, scheduled_generation(&driver)).await;
         assert!(steps.lock().unwrap().is_empty());
@@ -10939,6 +10968,35 @@ mod tests {
         assert_eq!(
             bodies[0]["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_NODE],
             "node-a"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_launch_retries_its_node_supervisors_refusal() {
+        let now = openshell_core::time::now_ms();
+        let stopping = || scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Suspending, now);
+        let mut script = launch_steps_through_secret(now);
+        script.extend([
+            (http::Method::GET, SCHEDULED_SANDBOX_PATH, stopping()),
+            (http::Method::GET, SCHEDULED_SANDBOX_PATH, stopping()),
+        ]);
+        let (mut driver, steps, _bodies) = scripted_driver(managed_config(&[]), script);
+        let shared = scheduled_shared_supervisor();
+        let placement = Arc::new(AcceptingPlacement {
+            refusals: 2.into(),
+            ..Default::default()
+        });
+        shared
+            .supervision()
+            .controller()
+            .install_placement(placement.clone());
+        driver.shared_supervisor = Some(shared);
+        launch_scheduled(&driver, scheduled_generation(&driver)).await;
+        assert!(steps.lock().unwrap().is_empty());
+        // Refused twice while its supervisor restarted, then placed.
+        assert_eq!(
+            placement.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            3
         );
     }
 
@@ -11003,6 +11061,22 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_secs(30)).await;
         // Still waiting: the sandbox was not read yet.
+        assert_eq!(steps.lock().unwrap().len(), 1);
+        // A member named node-a whose token proved no node does not count.
+        shared.supervision().controller().update_pool(
+            openshell_supervisor_control::PoolView {
+                members: vec![openshell_supervisor_control::MemberView {
+                    member_id: "node-a".to_string(),
+                    process_id: "node-a-process".to_string(),
+                    runtime_address: "10.0.0.1:5500".to_string(),
+                    leaving: false,
+                    node: None,
+                }],
+                ..Default::default()
+            },
+            tokio::time::Instant::now(),
+        );
+        tokio::time::sleep(Duration::from_secs(30)).await;
         assert_eq!(steps.lock().unwrap().len(), 1);
         attach_node_supervisors(&shared, &["node-a", "node-b"]);
         launch.await.unwrap();
@@ -11204,7 +11278,7 @@ mod tests {
         shared
             .supervision()
             .controller()
-            .install_placement(Arc::new(AcceptingPlacement));
+            .install_placement(Arc::new(AcceptingPlacement::default()));
         driver.shared_supervisor = Some(shared.clone());
         launch_scheduled(&driver, scheduled_generation(&driver)).await;
         assert!(steps.lock().unwrap().is_empty());

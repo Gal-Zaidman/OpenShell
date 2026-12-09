@@ -3280,6 +3280,7 @@ impl SupervisorPool {
                     process_id: member.process_id.clone(),
                     runtime_address: member.runtime_address.clone(),
                     leaving: member.leaving,
+                    node: member.node.clone(),
                 })
                 .collect(),
             owners: BTreeMap::new(),

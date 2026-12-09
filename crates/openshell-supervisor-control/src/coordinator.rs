@@ -34,6 +34,9 @@ use crate::status::SandboxInstanceStatusReport;
 /// Interval at which [`SharedSupervision::wait_for_ready`] re-reads the
 /// host's observations.
 const READINESS_POLL: Duration = Duration::from_secs(1);
+/// Interval at which [`SharedSupervision::launch`] retries a pinned member's
+/// refusal.
+const PINNED_PLACEMENT_RETRY: Duration = Duration::from_secs(1);
 /// Age, before a driver recovery began listing, past which a pool record the
 /// listing omits is withdrawn.
 ///
@@ -811,12 +814,14 @@ impl SharedSupervision {
     /// launch fails as [`LaunchError::Unplaced`], and beyond the pool's
     /// capacity as [`LaunchError::Refused`], so the caller fails its create
     /// before the workload runs. `member` pins the instance, as
-    /// [`PlacementRequest::member`] describes. An identical assignment
-    /// changes nothing.
+    /// [`PlacementRequest::member`] describes. Until `place_until`, a
+    /// [`pinned_member_refusal`] is retried, as while that member's
+    /// supervisor restarts. An identical assignment changes nothing.
     pub async fn launch<E, F>(
         &self,
         registration: &SandboxInstanceRegistration,
         member: Option<&str>,
+        place_until: Option<tokio::time::Instant>,
         persist: impl FnOnce(Vec<u8>) -> F + Send,
     ) -> Result<(), LaunchError<E>>
     where
@@ -836,14 +841,20 @@ impl SharedSupervision {
             tracing::warn!(route = %registration.route, "{NOT_READY}");
             return Err(LaunchError::Unplaced(NOT_READY.to_string()));
         };
-        if let Err(error) = placement
-            .place_launch(PlacementRequest {
-                assignment: assignment.clone(),
-                auth_epoch: registration.auth.auth_epoch.get(),
-                member: member.map(str::to_string),
-            })
-            .await
-        {
+        let request = PlacementRequest {
+            assignment: assignment.clone(),
+            auth_epoch: registration.auth.auth_epoch.get(),
+            member: member.map(str::to_string),
+        };
+        while let Err(error) = placement.place_launch(request.clone()).await {
+            if is_pinned_member_refusal(&error)
+                && place_until.is_some_and(|until| {
+                    tokio::time::Instant::now() + PINNED_PLACEMENT_RETRY < until
+                })
+            {
+                tokio::time::sleep(PINNED_PLACEMENT_RETRY).await;
+                continue;
+            }
             tracing::warn!(
                 route = %registration.route,
                 sandbox_id = %registration.sandbox_id,

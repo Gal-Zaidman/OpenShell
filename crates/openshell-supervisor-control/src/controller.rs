@@ -172,6 +172,8 @@ pub struct MemberView {
     pub runtime_address: String,
     /// The member announced it is leaving the pool.
     pub leaving: bool,
+    /// The node the member's identity token proved.
+    pub node: Option<String>,
 }
 
 /// The gateway's durable view of a supervisor pool, replaced as a whole by
@@ -1696,6 +1698,7 @@ mod tests {
             process_id: process.to_string(),
             runtime_address: format!("10.0.0.{}:5500", member.len()),
             leaving: false,
+            node: None,
         }
     }
 
