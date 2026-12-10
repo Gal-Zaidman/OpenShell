@@ -158,23 +158,6 @@ impl KubernetesComputeDriver {
             .ok_or_else(|| invalid("warm pool gateway coordination is missing"))
     }
 
-    /// Whether a spare's Pod is scheduled before its capacity reservation.
-    fn warm_schedules_first(&self) -> bool {
-        self.config.supervisor_topology == Some(SupervisorTopology::Node)
-    }
-
-    /// Whether a spare was prepared in the configured topology. A node
-    /// supervisor's spare records its node before reserving; a spare that
-    /// does not schedule first never records one.
-    pub(super) fn warm_spare_fits_topology(&self, object: &DynamicObject) -> bool {
-        let has_node = annotation(object, ANNOTATION_SANDBOX_RUNTIME_NODE).is_some();
-        if self.config.supervisor_topology == Some(SupervisorTopology::Node) {
-            has_node
-        } else {
-            !has_node || self.warm_schedules_first()
-        }
-    }
-
     /// Render the same canonical shape for preparation, claims and compatibility.
     fn warm_runtime_shape(
         &self,
@@ -609,23 +592,6 @@ impl KubernetesComputeDriver {
         let resource = resource_from_object(&object, &record)?;
         let names = record.names();
         ensure_unclaimed(&object)?;
-        // A spare prepared before a supervisor topology change can never run
-        // here; retire it so the pool refills.
-        let foreign = if self.warm_spare_fits_topology(&object) {
-            false
-        } else if self.config.supervisor_topology == Some(SupervisorTopology::Node) {
-            self.warm_supervision()?
-                .runtime_assignment(&record.workspace, &record.route())
-                .await
-                .map_err(KubernetesDriverError::Message)?
-                .is_some()
-        } else {
-            true
-        };
-        if foreign {
-            self.retire_recorded_warm_runtime(&resource).await?;
-            return Err(KubernetesDriverError::StalePreparation);
-        }
         self.admit_warm_runtime(&object).await?;
         self.create_sandbox_runtime_fence(&resource.namespace, &names)
             .await?;
@@ -642,8 +608,7 @@ impl KubernetesComputeDriver {
         let pod = self
             .wait_for_bootstrap_workload_pod(&pods, &resource.name, &resource.uid)
             .await?;
-        let schedules_first = self.warm_schedules_first();
-        validate_pod(&pod, &object, &record, schedules_first)?;
+        validate_pod(&pod, &object, &record)?;
         let pod_uid = pod
             .metadata
             .uid
@@ -655,35 +620,6 @@ impl KubernetesComputeDriver {
             object =
                 patch_annotations(&api.api, &object, serde_json::json!({POD_UID: pod_uid})).await?;
         }
-        // A node supervisor serves only its own node, so the scheduler picks the
-        // node before capacity is reserved. The missing bootstrap Secret keeps the
-        // ungated Pod from starting; a later pass resumes once it is bound.
-        let node = if schedules_first {
-            release_gate(&pods, &pod).await?;
-            let node = pod
-                .spec
-                .as_ref()
-                .and_then(|spec| spec.node_name.clone())
-                .ok_or_else(|| {
-                    KubernetesDriverError::Precondition("warm Pod is not scheduled yet".into())
-                })?;
-            if !node_supervisor_attached(self.warm_supervision()?.controller(), &node) {
-                return Err(KubernetesDriverError::Precondition(format!(
-                    "no supervisor attached on node {node} yet"
-                )));
-            }
-            if annotation(&object, ANNOTATION_SANDBOX_RUNTIME_NODE).is_none() {
-                object = patch_annotations(
-                    &api.api,
-                    &object,
-                    serde_json::json!({ANNOTATION_SANDBOX_RUNTIME_NODE: node}),
-                )
-                .await?;
-            }
-            Some(node)
-        } else {
-            None
-        };
         let namespace = Api::<Namespace>::all(self.client.clone())
             .get(&resource.namespace)
             .await
@@ -707,7 +643,7 @@ impl KubernetesComputeDriver {
             pod_uid: pod_uid.into(),
             secret_name: names.sandbox_secret.clone(),
             session_id: record.session_id,
-            member: node,
+            member: None,
         };
         let verification_keys = gateway_verification_keys(&record.trust.verification_keys)?;
         let workload_identity = ResolvedWorkloadIdentity::new(
@@ -718,7 +654,7 @@ impl KubernetesComputeDriver {
             format!("sandbox:{}", resource.uid),
         )
         .map_err(|error| invalid(&error.to_string()))?;
-        let prepared = bootstrap
+        let registration = bootstrap
             .prepare(
                 self.client.clone(),
                 self.warm_supervision()?,
@@ -780,21 +716,7 @@ impl KubernetesComputeDriver {
                     }
                 },
             )
-            .await;
-        let registration = match prepared {
-            // The node's supervisor refused it after its Secret exists, so it
-            // can never start here; retire it so the pool refills.
-            Err(KubernetesDriverError::Precondition(error))
-                if schedules_first
-                    && openshell_supervisor_control::coordinator::is_pinned_member_refusal(
-                        &error,
-                    ) =>
-            {
-                self.retire_recorded_warm_runtime(&resource).await?;
-                return Err(KubernetesDriverError::Precondition(error));
-            }
-            result => result?,
-        };
+            .await?;
 
         // Capacity is now durably reserved. Re-read the live resources after that
         // await; never release a replacement or an altered admission/fence.
@@ -837,7 +759,7 @@ impl KubernetesComputeDriver {
             .get(&resource.name)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
-        validate_pod(&current_pod, &current, &record, schedules_first)?;
+        validate_pod(&current_pod, &current, &record)?;
         if current_pod.metadata.uid != pod.metadata.uid {
             return Err(invalid("warm Pod changed during preparation"));
         }
@@ -968,20 +890,16 @@ fn same_resource(left: &WarmRuntimeResource, right: &WarmRuntimeResource) -> boo
         && left.session_id == right.session_id
 }
 
-/// `schedules_first` admits a Pod released for scheduling before its
-/// capacity reservation, which the node topology requires.
 fn validate_pod(
     pod: &Pod,
     object: &DynamicObject,
     record: &Record,
-    schedules_first: bool,
 ) -> Result<(), KubernetesDriverError> {
     ensure_unclaimed(object)?;
     if pod.metadata.deletion_timestamp.is_some() {
         return Err(KubernetesDriverError::StalePreparation);
     }
-    if !schedules_first
-        && annotation(object, RELEASE_AUTHORIZED) != Some("true")
+    if annotation(object, RELEASE_AUTHORIZED) != Some("true")
         && pod
             .spec
             .as_ref()
@@ -1010,8 +928,7 @@ fn validate_pod(
     // On retry after gate removal, check all other isolation fields using the
     // same admission validator. The immutable Pod UID was recorded before release.
     let mut validation = pod.clone();
-    if !has_gate(pod) && (schedules_first || annotation(object, RELEASE_AUTHORIZED) == Some("true"))
-    {
+    if !has_gate(pod) && annotation(object, RELEASE_AUTHORIZED) == Some("true") {
         validation
             .spec
             .as_mut()

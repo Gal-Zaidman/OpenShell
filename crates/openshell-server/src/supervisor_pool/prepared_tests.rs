@@ -194,43 +194,21 @@ async fn preparation_inventory_is_scoped_durable_and_excludes_unadmitted_and_cla
 }
 
 #[tokio::test]
-async fn node_bound_pools_prepare_only_on_the_pinned_nodes_supervisor() {
+async fn node_bound_pools_refuse_warm_preparation() {
     let fixture = Fixture::new().await;
     fixture.member("node-a", "p1", false).await;
-    fixture
-        .sandbox("sandbox-a", "generation-1", SandboxPhase::Provisioning)
-        .await;
     let pool = fixture.replica("gateway-a");
     pool.controller.bind_members_to_nodes();
-    let mut prepared = preparation(&fixture, "rt-prepared-0123456789").await;
+    let prepared = preparation(&fixture, "rt-prepared-0123456789").await;
 
-    for (member, refusal) in [
-        (None, "places only instances pinned"),
-        (Some("node-b"), "is not attached or has no room"),
-    ] {
-        prepared.member = member.map(str::to_string);
-        let error = pool.prepare_runtime(prepared.clone()).await.unwrap_err();
-        assert!(error.contains(refusal), "{error}");
-        assert!(
-            pool.assignment(&prepared.registration.route)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    prepared.member = Some("node-a".into());
-    pool.prepare_runtime(prepared.clone()).await.unwrap();
-    pool.activate_runtime(activation(&prepared, "sandbox-a"))
-        .await
-        .unwrap();
-    let record = pool
-        .assignment(&prepared.registration.route)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.payload.member_id.as_deref(), Some("node-a"));
-    assert_eq!(record.payload.sandbox_id, "sandbox-a");
+    let error = pool.prepare_runtime(prepared.clone()).await.unwrap_err();
+    assert!(error.contains("warm pools are not supported"), "{error}");
+    assert!(
+        pool.assignment(&prepared.registration.route)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

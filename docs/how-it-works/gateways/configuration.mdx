@@ -1900,11 +1900,8 @@ until claimed. The response supplies the assigned identity and credentials, so
 claims do not wait for Kubernetes Secret projection. The runtime makes no bootstrap
 request to the gateway. Shared supervisors receive claims through their existing
 assignment stream. Drain warm pools before changing supervisor topology.
-Replicas retire leftover spares they can identify as prepared in the other
-topology instead of claiming them.
-With `supervisor_topology = "node"`, a spare is scheduled first and then
-parks on the supervisor of its node; it waits until that supervisor joins the
-pool.
+Warm pools are not supported with `supervisor_topology = "node"`: the gateway
+refuses to prepare a spare before the scheduler picks its node.
 
 A claim keeps the existing Pod and supervisor connection. Policy, credentials,
 and the main process are assigned at claim time. A stopped sandbox starts with

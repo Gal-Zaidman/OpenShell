@@ -2273,9 +2273,10 @@ impl SupervisorPool {
         preparation: Option<(&str, &str)>,
     ) -> Result<(), String> {
         let assignment = &request.assignment;
+        // A warm runtime is reserved before the scheduler picks its node.
         if self.refuses_unpinned(request.member.as_deref()) {
             return Err(
-                "supervisor_topology = \"node\" places only instances pinned to their node's supervisor".into(),
+                "supervisor_topology = \"node\" places only instances pinned to their node's supervisor; warm pools are not supported in this topology".into(),
             );
         }
         let members = self

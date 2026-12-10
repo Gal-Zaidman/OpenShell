@@ -8,7 +8,7 @@ mod shared_supervisor;
 use openshell_e2e::harness::cli::{run_cli, wait_for_sandbox_phase};
 use openshell_e2e::harness::sandbox::SandboxGuard;
 use shared_supervisor::{
-    GATEWAY_CONTAINER, GATEWAY_SELECTOR, kubectl, kubectl_json, ready_spare, release_namespace,
+    GATEWAY_CONTAINER, GATEWAY_SELECTOR, kubectl, kubectl_json, release_namespace,
 };
 use std::time::Duration;
 
@@ -32,6 +32,58 @@ async fn generation(name: &str) -> shared_supervisor::Generation {
         workload_node: None,
         member: None,
     }
+}
+
+async fn ready_spare(excluding: Option<&str>) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_mins(6), async {
+        loop {
+            let resources = kubectl_json(&[
+                "get",
+                "--all-namespaces",
+                "sandboxes.agents.x-k8s.io",
+                "-l",
+                "openshell.ai/warm-pool",
+                "-o",
+                "json",
+            ])
+            .await;
+            let logs = kubectl(&[
+                "-n",
+                &release_namespace(),
+                "logs",
+                "-l",
+                GATEWAY_SELECTOR,
+                "-c",
+                GATEWAY_CONTAINER,
+                "--tail=2000",
+            ])
+            .await;
+            for resource in resources["items"].as_array().unwrap() {
+                let annotations = &resource["metadata"]["annotations"];
+                if resource["metadata"]["labels"]["openshell.ai/sandbox-id"].is_string()
+                    || resource["metadata"]["deletionTimestamp"].is_string()
+                    || annotations["openshell.ai/warm-runtime-released"] != "true"
+                {
+                    continue;
+                }
+                let record: serde_json::Value = serde_json::from_str(
+                    annotations["openshell.ai/warm-runtime"].as_str().unwrap(),
+                )
+                .unwrap();
+                let session = record["session_id"].as_str().unwrap();
+                if Some(session) != excluding
+                    && logs.lines().any(|line| {
+                        line.contains("warm runtime ready for claim") && line.contains(session)
+                    })
+                {
+                    return resource.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .expect("pool must produce an authenticated ready spare")
 }
 
 #[tokio::test]
